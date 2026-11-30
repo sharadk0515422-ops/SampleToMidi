@@ -1,0 +1,1592 @@
+name: Build Raga Muse VST3
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/raga.yml"
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Write plugin source files
+        run: |
+          mkdir -p RagaMuse/Source
+          cat > RagaMuse/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.22)
+          set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+          project(RagaMuse VERSION 1.0.0 LANGUAGES C CXX)
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+          include(FetchContent)
+          FetchContent_Declare(JUCE
+              GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
+              GIT_TAG 8.0.4
+              GIT_SHALLOW ON)
+          FetchContent_MakeAvailable(JUCE)
+
+          juce_add_plugin(RagaMuse
+              COMPANY_NAME "Sharad"
+              PLUGIN_MANUFACTURER_CODE Shrd
+              PLUGIN_CODE Rgms
+              FORMATS VST3
+              PRODUCT_NAME "Raga Muse"
+              IS_SYNTH FALSE
+              NEEDS_MIDI_INPUT FALSE
+              NEEDS_MIDI_OUTPUT FALSE
+              VST3_CATEGORIES Fx
+              COPY_PLUGIN_AFTER_BUILD FALSE)
+
+          target_sources(RagaMuse PRIVATE Source/Plugin.cpp Source/Engine.h)
+
+          target_compile_definitions(RagaMuse PUBLIC
+              JUCE_WEB_BROWSER=0
+              JUCE_USE_CURL=0
+              JUCE_VST3_CAN_REPLACE_VST2=0)
+
+          target_link_libraries(RagaMuse
+              PRIVATE juce::juce_audio_utils
+              PUBLIC juce::juce_recommended_config_flags
+                     juce::juce_recommended_warning_flags)
+          EOF
+          cat > RagaMuse/Source/Engine.h <<'EOF'
+          #pragma once
+          #include <juce_audio_utils/juce_audio_utils.h>
+          #include <algorithm>
+          #include <array>
+          #include <atomic>
+          #include <cmath>
+          #include <vector>
+
+          namespace rm
+          {
+          constexpr float kTwoPi = 6.28318530717958647692f;
+
+          inline const char* const kNoteNames[12] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
+
+          //==============================================================================
+          struct ScaleDef { const char* name; const char* raga; int n; int iv[8]; };
+
+          inline const ScaleDef kScales[] = {
+              { "Major",            "Bilawal",  7, { 0, 2, 4, 5, 7, 9, 11 } },
+              { "Minor",            "Asavari",  7, { 0, 2, 3, 5, 7, 8, 10 } },
+              { "Harmonic Minor",   "",         7, { 0, 2, 3, 5, 7, 8, 11 } },
+              { "Dorian",           "Kafi",     7, { 0, 2, 3, 5, 7, 9, 10 } },
+              { "Mixolydian",       "Khamaj",   7, { 0, 2, 4, 5, 7, 9, 10 } },
+              { "Phrygian",         "Bhairavi", 7, { 0, 1, 3, 5, 7, 8, 10 } },
+              { "Lydian",           "Yaman",    7, { 0, 2, 4, 6, 7, 9, 11 } },
+              { "Major Pentatonic", "Bhoopali", 5, { 0, 2, 4, 7, 9 } },
+              { "Minor Pentatonic", "",         5, { 0, 3, 5, 7, 10 } },
+              { "Raga Malkauns",    "",         5, { 0, 3, 5, 8, 10 } },
+              { "Raga Bhairav",     "",         7, { 0, 1, 4, 5, 7, 8, 11 } },
+              { "Raga Todi",        "",         7, { 0, 1, 3, 6, 7, 8, 11 } },
+              { "Raga Marwa",       "",         6, { 0, 1, 4, 6, 9, 11 } },
+          };
+          constexpr int kNumScales = (int) (sizeof (kScales) / sizeof (kScales[0]));
+
+          inline juce::String scaleLabel (int i)
+          {
+              const auto& s = kScales[i];
+              juce::String t (s.name);
+              if (s.raga[0] != 0) t << " - " << s.raga;
+              return t;
+          }
+
+          //==============================================================================
+          struct InstDef
+          {
+              const char* name; bool indian; bool plucked;
+              int nHarm; float harm[10];
+              float att, dec, sus, rel;
+              float hdecay;
+              float vibRate, vibDepth;
+              float breath;
+              int unison; float detune;
+              float glide;
+              float t60, bright, buzz;
+              int center; float gain;
+          };
+
+          inline const InstDef kInst[] = {
+           { "Piano",     false, false, 8,  { 1.0f, .6f, .35f, .25f, .15f, .1f, .07f, .05f, 0, 0 },          .004f, 1.1f, 0.0f, .25f, 2.2f, 0.0f, 0.0f, 0.0f, 2, 2.5f, 0.0f, 0.0f, 0.0f, 0.0f, 64, .5f },
+           { "Guitar",    false, true,  0,  {},                                                                .002f, 0.0f, 1.0f, .35f, 0.0f, 0.0f, 0.0f, 0.0f, 1, 0.0f, 0.0f, 2.2f, .35f, 0.0f, 60, .6f },
+           { "Flute",     false, false, 5,  { 1.0f, .25f, .1f, .05f, .03f, 0, 0, 0, 0, 0 },                   .06f,  .2f,  .85f, .12f, 0.0f, 5.0f, .12f, .05f, 1, 0.0f, .03f, 0.0f, 0.0f, 0.0f, 74, .5f },
+           { "Strings",   false, false, 8,  { 1.0f, .5f, .33f, .25f, .2f, .15f, .12f, .1f, 0, 0 },           .25f,  .3f,  .85f, .5f,  0.0f, 5.2f, .06f, 0.0f, 3, 9.0f, 0.0f, 0.0f, 0.0f, 0.0f, 62, .3f },
+           { "Sitar",     true,  true,  0,  {},                                                                .002f, 0.0f, 1.0f, .5f,  0.0f, 0.0f, 0.0f, 0.0f, 1, 0.0f, 0.0f, 3.0f, .75f, 3.0f, 62, .5f },
+           { "Bansuri",   true,  false, 5,  { 1.0f, .18f, .2f, .06f, .03f, 0, 0, 0, 0, 0 },                  .09f,  .25f, .8f,  .18f, 0.0f, 5.5f, .18f, .09f, 1, 0.0f, .09f, 0.0f, 0.0f, 0.0f, 72, .5f },
+           { "Harmonium", true,  false, 8,  { 1.0f, .7f, .6f, .5f, .4f, .3f, .2f, .15f, 0, 0 },              .03f,  .1f,  1.0f, .08f, 0.0f, 0.0f, 0.0f, 0.0f, 2, 6.0f, 0.0f, 0.0f, 0.0f, 0.0f, 60, .28f },
+           { "Santoor",   true,  false, 8,  { 1.0f, .5f, .4f, .3f, .2f, .15f, .1f, .08f, 0, 0 },             .002f, .9f,  0.0f, .3f,  3.0f, 0.0f, 0.0f, 0.0f, 3, 7.0f, 0.0f, 0.0f, 0.0f, 0.0f, 69, .4f },
+           { "Sarangi",   true,  false, 10, { 1.0f, .8f, .7f, .6f, .5f, .4f, .3f, .25f, .2f, .15f },         .12f,  .3f,  .9f,  .2f,  0.0f, 5.0f, .2f,  .02f, 1, 0.0f, .1f,  0.0f, 0.0f, 0.0f, 62, .25f },
+           { "Veena",     true,  true,  0,  {},                                                                .002f, 0.0f, 1.0f, .5f,  0.0f, 0.0f, 0.0f, 0.0f, 1, 0.0f, 0.0f, 3.5f, .5f,  .8f,  60, .55f },
+          };
+          constexpr int kNumInst = (int) (sizeof (kInst) / sizeof (kInst[0]));
+
+          //==============================================================================
+          // Listens to the vocal on a background thread: pitch (YIN), key/scale, tempo.
+          class Analyzer : public juce::Thread
+          {
+          public:
+              Analyzer()
+                  : juce::Thread ("RagaMuse Analyzer"), fifo (1 << 16), ring ((size_t) (1 << 16), 0.0f)
+              {
+                  for (auto& c : chroma) c.store (0.0f);
+                  histo.fill (0.0f);
+                  onset.assign ((size_t) kOnsetLen, 0.0f);
+                  tmpOnset.assign ((size_t) kOnsetLen, 0.0f);
+                  acBuf.assign ((size_t) kOnsetLen, 0.0f);
+                  frame.assign ((size_t) kFrame, 0.0f);
+                  circ.assign ((size_t) kFrame, 0.0f);
+                  cmnd.assign ((size_t) kFrame, 0.0f);
+              }
+              ~Analyzer() override { stopThread (2000); }
+
+              void prepare (double sr)
+              {
+                  stopThread (2000);
+                  dec = juce::jmax (1, (int) std::lround (sr / 11025.0));
+                  dsr = sr / dec;
+                  hopRate = dsr / kHop;
+                  fifo.reset();
+                  decAcc = 0.0f; decCount = 0;
+                  resetState();
+                  startThread();
+              }
+
+              void requestReset() { resetFlag.store (true); }
+
+              // audio thread
+              void pushSample (float x) noexcept
+              {
+                  decAcc += x;
+                  if (++decCount < dec) return;
+                  const float v = decAcc / (float) dec;
+                  decAcc = 0.0f; decCount = 0;
+                  int s1, z1, s2, z2;
+                  fifo.prepareToWrite (1, s1, z1, s2, z2);
+                  if (z1 > 0) { ring[(size_t) s1] = v; fifo.finishedWrite (1); }
+              }
+
+              std::atomic<int>   keyRoot { 0 };
+              std::atomic<int>   scaleIdx { 0 };
+              std::atomic<float> bpm { 100.0f };
+              std::atomic<float> vocalMidi { -1.0f };
+              std::atomic<float> progress { 0.0f };
+              std::atomic<float> level { 0.0f };
+              std::atomic<float> chroma[12];
+
+              void run() override
+              {
+                  while (! threadShouldExit())
+                  {
+                      const int ready = fifo.getNumReady();
+                      if (ready > 0)
+                      {
+                          int s1, z1, s2, z2;
+                          fifo.prepareToRead (ready, s1, z1, s2, z2);
+                          for (int i = 0; i < z1; ++i) feed (ring[(size_t) (s1 + i)]);
+                          for (int i = 0; i < z2; ++i) feed (ring[(size_t) (s2 + i)]);
+                          fifo.finishedRead (z1 + z2);
+                      }
+                      else
+                          wait (8);
+                  }
+              }
+
+          private:
+              static constexpr int kFrame = 512, kHop = 128, kOnsetLen = 1024;
+
+              juce::AbstractFifo fifo;
+              std::vector<float> ring;
+              float decAcc = 0.0f; int decCount = 0, dec = 4;
+              double dsr = 11025.0, hopRate = 86.0;
+              std::atomic<bool> resetFlag { false };
+
+              std::vector<float> frame, circ, cmnd, onset, tmpOnset, acBuf;
+              int wr = 0, sinceHop = 0, onsetPos = 0, onsetCount = 0, voicedHops = 0, hopsSinceEst = 0;
+              float prevDb = -80.0f, prevMidi = -1.0f;
+              std::array<float, 12> histo;
+              int curRoot = 0, curScale = 0; bool haveKey = false;
+              float bpmEst = 0.0f, pendingBpm = 0.0f; int pendingCount = 0;
+
+              void resetState()
+              {
+                  histo.fill (0.0f);
+                  std::fill (onset.begin(), onset.end(), 0.0f);
+                  onsetPos = onsetCount = voicedHops = hopsSinceEst = 0;
+                  prevDb = -80.0f; prevMidi = -1.0f;
+                  haveKey = false; bpmEst = 0.0f; pendingBpm = 0.0f; pendingCount = 0;
+                  progress.store (0.0f);
+                  for (auto& c : chroma) c.store (0.0f);
+              }
+
+              void feed (float x)
+              {
+                  circ[(size_t) wr] = x;
+                  wr = (wr + 1) % kFrame;
+                  if (++sinceHop >= kHop)
+                  {
+                      sinceHop = 0;
+                      if (resetFlag.exchange (false)) resetState();
+                      processHop();
+                  }
+              }
+
+              void processHop()
+              {
+                  for (int i = 0; i < kFrame; ++i) frame[(size_t) i] = circ[(size_t) ((wr + i) % kFrame)];
+
+                  double e = 0.0;
+                  for (float v : frame) e += (double) v * v;
+                  const float rms = (float) std::sqrt (e / kFrame);
+                  level.store (rms);
+
+                  const float db = juce::jmax (-80.0f, 20.0f * std::log10 (rms + 1.0e-5f));
+                  const float flux = juce::jmax (0.0f, db - prevDb);
+                  prevDb = db;
+                  onset[(size_t) onsetPos] = flux;
+                  onsetPos = (onsetPos + 1) % kOnsetLen;
+                  onsetCount = juce::jmin (onsetCount + 1, kOnsetLen);
+
+                  float midi = -1.0f;
+                  if (rms > 0.006f) midi = yin();
+                  const bool stable = midi > 0.0f && prevMidi > 0.0f && std::abs (midi - prevMidi) < 0.7f;
+                  prevMidi = midi;
+                  vocalMidi.store (midi);
+
+                  if (stable)
+                  {
+                      const int pc = (((int) std::lround (midi)) % 12 + 12) % 12;
+                      histo[(size_t) pc] += juce::jlimit (0.05f, 1.0f, rms * 8.0f);
+                      ++voicedHops;
+                  }
+                  for (auto& h : histo) h *= 0.9998f;
+
+                  progress.store (juce::jmin (1.0f, (float) voicedHops / (float) (2.5 * hopRate)));
+
+                  if (++hopsSinceEst >= (int) hopRate)
+                  {
+                      hopsSinceEst = 0;
+                      estimateKey();
+                      estimateTempo();
+                      float mx = 0.0f;
+                      for (float h : histo) mx = juce::jmax (mx, h);
+                      for (int i = 0; i < 12; ++i) chroma[i].store (mx > 0.0f ? histo[(size_t) i] / mx : 0.0f);
+                  }
+              }
+
+              float yin()
+              {
+                  const int tauMin = juce::jmax (2, (int) (dsr / 1000.0));
+                  const int tauMax = juce::jmin (kFrame / 2 - 1, (int) (dsr / 70.0));
+                  const int W = kFrame - tauMax;
+                  float run = 0.0f;
+                  cmnd[0] = 1.0f;
+                  for (int tau = 1; tau <= tauMax; ++tau)
+                  {
+                      float d = 0.0f;
+                      for (int j = 0; j < W; ++j)
+                      {
+                          const float diff = frame[(size_t) j] - frame[(size_t) (j + tau)];
+                          d += diff * diff;
+                      }
+                      run += d;
+                      cmnd[(size_t) tau] = run > 0.0f ? d * (float) tau / run : 1.0f;
+                  }
+
+                  int best = -1;
+                  for (int tau = tauMin; tau <= tauMax; ++tau)
+                  {
+                      if (cmnd[(size_t) tau] < 0.15f)
+                      {
+                          while (tau + 1 <= tauMax && cmnd[(size_t) (tau + 1)] < cmnd[(size_t) tau]) ++tau;
+                          best = tau;
+                          break;
+                      }
+                  }
+                  if (best < 0)
+                  {
+                      float m = 1.0e9f;
+                      for (int tau = tauMin; tau <= tauMax; ++tau)
+                          if (cmnd[(size_t) tau] < m) { m = cmnd[(size_t) tau]; best = tau; }
+                      if (m > 0.3f) return -1.0f;
+                  }
+
+                  float t = (float) best;
+                  if (best > tauMin && best < tauMax)
+                  {
+                      const float a = cmnd[(size_t) (best - 1)], b = cmnd[(size_t) best], c = cmnd[(size_t) (best + 1)];
+                      const float den = a - 2.0f * b + c;
+                      if (std::abs (den) > 1.0e-9f) t += 0.5f * (a - c) / den;
+                  }
+                  const float f0 = (float) (dsr / t);
+                  if (f0 < 60.0f || f0 > 1100.0f) return -1.0f;
+                  return 69.0f + 12.0f * std::log2 (f0 / 440.0f);
+              }
+
+              void estimateKey()
+              {
+                  float tot = 0.0f;
+                  for (float h : histo) tot += h;
+                  if (tot < 0.5f) return;
+                  float hn[12];
+                  for (int i = 0; i < 12; ++i) hn[i] = histo[(size_t) i] / tot;
+
+                  auto score = [&] (int r, int s)
+                  {
+                      const auto& sc = kScales[s];
+                      float in = 0.0f; int unused = 0;
+                      for (int k = 0; k < sc.n; ++k)
+                      {
+                          const int pc = (r + sc.iv[k]) % 12;
+                          in += hn[pc];
+                          if (hn[pc] < 0.025f) ++unused;
+                      }
+                      return in - 0.035f * (float) unused + 0.35f * hn[r] + 0.12f * hn[(r + 7) % 12];
+                  };
+
+                  float best = -1.0e9f; int br = 0, bs = 0;
+                  for (int r = 0; r < 12; ++r)
+                      for (int s = 0; s < kNumScales; ++s)
+                      {
+                          const float sc = score (r, s);
+                          if (sc > best) { best = sc; br = r; bs = s; }
+                      }
+                  const float cur = haveKey ? score (curRoot, curScale) : -1.0e9f;
+                  if (! haveKey || best > cur + 0.04f) { curRoot = br; curScale = bs; haveKey = true; }
+                  keyRoot.store (curRoot);
+                  scaleIdx.store (curScale);
+              }
+
+              void estimateTempo()
+              {
+                  if (onsetCount < (int) (4.0 * hopRate)) return;
+                  const int N = onsetCount;
+                  const int start = (onsetPos - N + kOnsetLen) % kOnsetLen;
+                  double mean = 0.0;
+                  for (int i = 0; i < N; ++i) { tmpOnset[(size_t) i] = onset[(size_t) ((start + i) % kOnsetLen)]; mean += tmpOnset[(size_t) i]; }
+                  mean /= N;
+                  double ac0 = 0.0;
+                  for (int i = 0; i < N; ++i) { tmpOnset[(size_t) i] -= (float) mean; ac0 += (double) tmpOnset[(size_t) i] * tmpOnset[(size_t) i]; }
+                  if (ac0 < 1.0e-6) return;
+
+                  const int lagMin = juce::jmax (3, (int) (hopRate * 60.0 / 200.0));
+                  const int lagMax = juce::jmin (N / 2 - 2, (int) (hopRate * 60.0 / 55.0));
+                  for (int lag = lagMin - 1; lag <= lagMax + 1; ++lag)
+                  {
+                      double s = 0.0;
+                      for (int i = 0; i + lag < N; ++i) s += (double) tmpOnset[(size_t) i] * tmpOnset[(size_t) (i + lag)];
+                      acBuf[(size_t) lag] = (float) (s / ac0 * (double) N / (double) (N - lag));
+                  }
+
+                  float bestScore = 0.0f; int bestLag = -1;
+                  for (int lag = lagMin; lag <= lagMax; ++lag)
+                  {
+                      const float a = acBuf[(size_t) (lag - 1)], b = acBuf[(size_t) lag], c = acBuf[(size_t) (lag + 1)];
+                      if (b > a && b >= c)
+                      {
+                          const double bp = 60.0 * hopRate / lag;
+                          const double oct = std::log2 (bp / 105.0) / 0.75;
+                          const float w = (float) std::exp (-0.5 * oct * oct);
+                          if (b * w > bestScore) { bestScore = b * w; bestLag = lag; }
+                      }
+                  }
+                  if (bestLag < 0 || acBuf[(size_t) bestLag] < 0.05f) return;
+
+                  float lagf = (float) bestLag;
+                  {
+                      const float a = acBuf[(size_t) (bestLag - 1)], b = acBuf[(size_t) bestLag], c = acBuf[(size_t) (bestLag + 1)];
+                      const float den = a - 2.0f * b + c;
+                      if (std::abs (den) > 1.0e-9f) lagf += juce::jlimit (-0.5f, 0.5f, 0.5f * (a - c) / den);
+                  }
+                  const float cand = juce::jlimit (60.0f, 180.0f, (float) (60.0 * hopRate / lagf));
+
+                  if (bpmEst <= 0.0f) bpmEst = cand;
+                  else if (std::abs (cand / bpmEst - 1.0f) < 0.06f) { bpmEst += 0.35f * (cand - bpmEst); pendingCount = 0; }
+                  else
+                  {
+                      if (pendingBpm > 0.0f && std::abs (cand - pendingBpm) / pendingBpm < 0.05f) ++pendingCount;
+                      else { pendingBpm = cand; pendingCount = 1; }
+                      if (pendingCount >= 3) { bpmEst = cand; pendingCount = 0; }
+                  }
+                  bpm.store (bpmEst);
+              }
+          };
+
+          //==============================================================================
+          struct Voice
+          {
+              bool active = false, held = false;
+              int note = -1;
+              uint64_t age = 0;
+              const InstDef* d = nullptr;
+              double sr = 44100.0;
+              float freq = 440.0f, target = 440.0f, vel = 1.0f, norm = 1.0f;
+              double ph[3] = { 0, 0, 0 };
+              float detRatio[3] = { 1.0f, 1.0f, 1.0f };
+              double vibPh = 0.0;
+              float vibAmt = 0.0f;
+              float harmGain[10] = {};
+              float hdCoef[10] = {};
+              float env = 0.0f; int stage = 0;
+              float attInc = 0.01f, decCoef = 0.999f, relCoef = 0.999f, glideCoef = 1.0f;
+              float noiseLp = 0.0f;
+              juce::Random rng;
+              std::vector<float> buf;
+              int N = 4, pos = 0;
+              float apx = 0.0f, apy = 0.0f, apA = 0.0f, lp1 = 0.0f, g = 0.99f, c = 0.5f;
+
+              void start (int n, float v, const InstDef* def, double sampleRate)
+              {
+                  d = def; sr = sampleRate; note = n; vel = v; held = true; active = true;
+                  freq = target = (float) juce::MidiMessage::getMidiNoteInHertz (n);
+                  vibPh = 0.0; vibAmt = 0.0f; noiseLp = 0.0f; env = 0.0f; stage = 1;
+                  attInc = 1.0f / juce::jmax (1.0f, (float) (d->att * sr));
+                  decCoef = std::exp (-1.0f / (juce::jmax (0.001f, d->dec) * (float) sr));
+                  relCoef = std::exp (-6.0f / (juce::jmax (0.01f, d->rel) * (float) sr));
+                  glideCoef = d->glide > 0.0f ? 1.0f - std::exp (-1.0f / (d->glide * (float) sr)) : 1.0f;
+
+                  if (d->plucked)
+                  {
+                      startString();
+                  }
+                  else
+                  {
+                      float sum = 0.0f;
+                      for (int k = 0; k < d->nHarm; ++k) sum += d->harm[k];
+                      norm = 1.0f / (juce::jmax (0.1f, sum) * std::sqrt ((float) d->unison));
+                      for (int k = 0; k < 10; ++k)
+                      {
+                          harmGain[k] = 1.0f;
+                          hdCoef[k] = std::exp (-d->hdecay * (float) k / (float) sr);
+                      }
+                      for (int u = 0; u < 3; ++u)
+                      {
+                          ph[u] = rng.nextDouble() * (double) kTwoPi;
+                          detRatio[u] = std::pow (2.0f, ((float) u - 0.5f * (float) (d->unison - 1)) * d->detune / 1200.0f);
+                      }
+                  }
+              }
+
+              void retarget (int n, float v)
+              {
+                  note = n; vel = v; held = true;
+                  target = (float) juce::MidiMessage::getMidiNoteInHertz (n);
+                  if (stage == 3) stage = 2;
+              }
+
+              void release() { held = false; if (active) stage = 3; }
+
+              void startString()
+              {
+                  c = 0.5f + 0.5f * d->bright * 0.9f;
+                  const double D = sr / (double) freq - (1.0 - (double) c);
+                  int n = (int) std::floor (D);
+                  float frac = (float) (D - (double) n);
+                  if (frac < 0.5f) { n -= 1; frac += 1.0f; }
+                  N = juce::jlimit (4, (int) buf.size(), n);
+                  apA = (1.0f - frac) / (1.0f + frac);
+                  apx = apy = lp1 = 0.0f; pos = 0;
+                  g = juce::jmin (0.9995f, std::pow (10.0f, -3.0f / (freq * d->t60)));
+
+                  const float k = 0.3f + 0.7f * d->bright;
+                  float prev = 0.0f, mean = 0.0f;
+                  for (int i = 0; i < N; ++i)
+                  {
+                      const float r = rng.nextFloat() * 2.0f - 1.0f;
+                      prev = k * r + (1.0f - k) * prev;
+                      buf[(size_t) i] = prev; mean += prev;
+                  }
+                  mean /= (float) N;
+                  float peak = 0.0f;
+                  for (int i = 0; i < N; ++i) { buf[(size_t) i] -= mean; peak = juce::jmax (peak, std::abs (buf[(size_t) i])); }
+                  const float sc = peak > 0.0f ? 1.0f / peak : 1.0f;
+                  for (int i = 0; i < N; ++i) buf[(size_t) i] *= sc;
+              }
+
+              float tick()
+              {
+                  if (! active) return 0.0f;
+
+                  switch (stage)
+                  {
+                      case 1: env += attInc; if (env >= 1.0f) { env = 1.0f; stage = 2; } break;
+                      case 2:
+                          env = d->sus + (env - d->sus) * decCoef;
+                          if (d->sus < 0.001f && env < 0.0004f) { active = false; return 0.0f; }
+                          break;
+                      case 3: env *= relCoef; if (env < 0.0004f) { active = false; return 0.0f; } break;
+                      default: break;
+                  }
+
+                  float out;
+                  if (d->plucked)
+                  {
+                      const float x = buf[(size_t) pos];
+                      const float y = apA * x + apx - apA * apy;
+                      apx = x; apy = y;
+                      const float z = g * (c * y + (1.0f - c) * lp1);
+                      lp1 = y;
+                      buf[(size_t) pos] = z;
+                      if (++pos >= N) pos = 0;
+                      out = y;
+                      if (d->buzz > 0.0f) out = std::tanh (out * d->buzz * 2.0f) * (0.8f / (1.0f + 0.3f * d->buzz));
+                  }
+                  else
+                  {
+                      freq += (target - freq) * glideCoef;
+                      const float vib = 1.0f + d->vibDepth * 0.0578f * vibAmt * (float) std::sin (vibPh);
+                      vibPh += (double) kTwoPi * d->vibRate / sr;
+                      if (vibPh > (double) kTwoPi) vibPh -= (double) kTwoPi;
+                      vibAmt = std::min (1.0f, vibAmt + (float) (1.0 / (0.5 * sr)));
+                      const float f = freq * vib;
+
+                      float s = 0.0f;
+                      for (int u = 0; u < d->unison; ++u)
+                      {
+                          const float fu = f * detRatio[u];
+                          ph[u] += (double) kTwoPi * (double) fu / sr;
+                          if (ph[u] > (double) kTwoPi) ph[u] -= (double) kTwoPi;
+                          const int maxK = std::min (d->nHarm, (int) (0.45 * sr / (double) fu));
+                          for (int k = 0; k < maxK; ++k)
+                              s += d->harm[k] * harmGain[k] * (float) std::sin ((double) (k + 1) * ph[u]);
+                      }
+                      for (int k = 0; k < d->nHarm; ++k) harmGain[k] *= hdCoef[k];
+
+                      noiseLp += 0.25f * ((rng.nextFloat() * 2.0f - 1.0f) - noiseLp);
+                      out = s * norm + d->breath * noiseLp * 2.0f;
+                  }
+                  return out * env * vel * d->gain;
+              }
+          };
+
+          //==============================================================================
+          class Engine
+          {
+          public:
+              void prepare (double sampleRate)
+              {
+                  sr = sampleRate;
+                  const int maxLen = (int) (sr / 45.0) + 16;
+                  for (auto& v : voices) { v.buf.assign ((size_t) maxLen, 0.0f); v.active = false; v.held = false; }
+                  for (int i = 0; i < 3; ++i) droneF[i] = 65.0f * (i == 0 ? 1.0f : i == 1 ? 1.5f : 2.0f);
+                  setInstrument (inst);
+              }
+
+              void setInstrument (int i) { inst = juce::jlimit (0, kNumInst - 1, i); def = &kInst[inst]; }
+
+              void noteOn (int note, float vel)
+              {
+                  if (def->glide > 0.0f && ! def->plucked)
+                      for (auto& v : voices)
+                          if (v.active && v.held && v.d == def) { v.retarget (note, vel); return; }
+
+                  Voice* v = nullptr;
+                  for (auto& x : voices) if (! x.active) { v = &x; break; }
+                  if (v == nullptr)
+                  {
+                      v = &voices[0];
+                      for (auto& x : voices) if (x.age < v->age) v = &x;
+                  }
+                  v->age = ++counter;
+                  v->start (note, vel, def, sr);
+              }
+
+              void noteOff (int note)
+              {
+                  for (auto& v : voices) if (v.active && v.held && v.note == note) v.release();
+              }
+
+              void allNotesOff() { for (auto& v : voices) if (v.active) v.release(); }
+
+              void setDrone (float level, int rootMidi)
+              {
+                  droneTarget = level;
+                  droneRootHz = (float) juce::MidiMessage::getMidiNoteInHertz (rootMidi);
+              }
+
+              float tick()
+              {
+                  float s = 0.0f;
+                  for (auto& v : voices) s += v.tick();
+                  return s + droneTick();
+              }
+
+          private:
+              double sr = 44100.0;
+              int inst = 0;
+              const InstDef* def = &kInst[0];
+              Voice voices[10];
+              uint64_t counter = 0;
+
+              float droneTarget = 0.0f, droneLevel = 0.0f, droneRootHz = 65.0f;
+              float droneF[3] = { 65.0f, 97.5f, 130.0f };
+              double droneP[3] = { 0, 0, 0 };
+              double lfoPh = 0.0;
+
+              float droneTick()
+              {
+                  droneLevel += (droneTarget - droneLevel) * 0.0004f;
+                  if (droneLevel < 0.0005f && droneTarget < 0.0005f) return 0.0f;
+                  static const float ratio[3] = { 1.0f, 1.5f, 2.0f };
+                  static const float amps[5] = { 1.0f, 0.5f, 0.33f, 0.2f, 0.12f };
+                  lfoPh += (double) kTwoPi * 0.23 / sr;
+                  if (lfoPh > (double) kTwoPi) lfoPh -= (double) kTwoPi;
+                  float s = 0.0f;
+                  for (int i = 0; i < 3; ++i)
+                  {
+                      droneF[i] += (droneRootHz * ratio[i] - droneF[i]) * 0.0004f;
+                      droneP[i] += (double) kTwoPi * (double) droneF[i] / sr;
+                      if (droneP[i] > (double) kTwoPi) droneP[i] -= (double) kTwoPi;
+                      const float shimmer = 0.65f + 0.35f * (float) std::sin (lfoPh + (double) i * 2.1);
+                      float h = 0.0f;
+                      for (int k = 0; k < 5; ++k) h += amps[k] * (float) std::sin ((double) (k + 1) * droneP[i]);
+                      s += h * shimmer;
+                  }
+                  return s * droneLevel * 0.12f;
+              }
+          };
+
+          //==============================================================================
+          // Phrase-based melody generator. 16 eighth-note steps = 2 bars. Chord tones on strong beats,
+          // motif repeated with small variations, cadence every 4th phrase, optional harmony to the vocal.
+          class MelodyGen
+          {
+          public:
+              static constexpr int REST = -999;
+
+              void reset()
+              {
+                  needNew = true; noteLeft = 0; curNote = -1; lastPh = -1; phraseCount = -1;
+                  for (int i = 0; i < 16; ++i) { pat[i] = REST; len[i] = 1; }
+              }
+              void forceNew() { needNew = true; }
+
+              static int scaleNote (int root, const ScaleDef& sc, int idx)
+              {
+                  const int n = sc.n;
+                  const int oct = idx >= 0 ? idx / n : -((-idx + n - 1) / n);
+                  const int deg = idx - oct * n;
+                  return 48 + root + 12 * oct + sc.iv[deg];
+              }
+
+              static int nearestIdx (int root, const ScaleDef& sc, int midi)
+              {
+                  int best = 0, bd = 1000;
+                  for (int i = -3 * sc.n; i <= 6 * sc.n; ++i)
+                  {
+                      const int dd = std::abs (scaleNote (root, sc, i) - midi);
+                      if (dd < bd) { bd = dd; best = i; }
+                  }
+                  return best;
+              }
+
+              bool step (Engine& eng, long long si, int root, int sIdx, float density, float follow,
+                         float vocalMidi, int octShift, const InstDef& d, int& outNote, float& outVel, int& outLen)
+              {
+                  const ScaleDef& sc = kScales[sIdx];
+                  if (si < 0) si = 0;
+                  const int s = (int) (si % 16);
+                  const long long ph = si / 16;
+                  const bool mono = d.glide > 0.0f && ! d.plucked;
+
+                  if (ph != lastPh || needNew)
+                  {
+                      const bool newPhrase = (ph != lastPh);
+                      if (newPhrase) { lastPh = ph; ++phraseCount; }
+                      const bool fresh = needNew || (phraseCount % 2 == 0);
+                      buildPattern (sc, density, ! fresh, newPhrase && (phraseCount % 4 == 3));
+                      needNew = false;
+                  }
+
+                  const int rel = pat[s];
+                  const bool wantNew = (rel != REST);
+                  if (noteLeft > 0)
+                  {
+                      --noteLeft;
+                      if (noteLeft == 0 || wantNew)
+                      {
+                          if (! (mono && wantNew)) eng.noteOff (curNote);
+                          noteLeft = 0;
+                      }
+                  }
+                  if (! wantNew) return false;
+
+                  const int center = d.center;
+                  const int idxC = nearestIdx (root, sc, center);
+                  int note = scaleNote (root, sc, idxC + rel);
+
+                  if (vocalMidi > 0.0f && follow > 0.01f && rnd.nextFloat() < follow * 0.7f)
+                  {
+                      const int vi = nearestIdx (root, sc, (int) std::lround (vocalMidi));
+                      note = scaleNote (root, sc, vi + 2);
+                      while (note > center + 9) note -= 12;
+                      while (note < center - 9) note += 12;
+                  }
+                  note = juce::jlimit (28, 108, note + 12 * octShift);
+
+                  outVel = (s % 4 == 0) ? 0.95f : 0.65f + 0.25f * rnd.nextFloat();
+                  outLen = len[s];
+                  outNote = note;
+                  eng.noteOn (note, outVel);
+                  curNote = note;
+                  noteLeft = outLen;
+                  return true;
+              }
+
+          private:
+              int pat[16], len[16];
+              int noteLeft = 0, curNote = -1, phraseCount = -1;
+              long long lastPh = -1;
+              bool needNew = true;
+              juce::Random rnd;
+
+              static int snapChord (int cur, int n, int c1, int c2)
+              {
+                  for (int dd = 0; dd <= n; ++dd)
+                      for (int sgn = 0; sgn < 2; ++sgn)
+                      {
+                          const int t = cur + (sgn == 0 ? dd : -dd);
+                          const int deg = ((t % n) + n) % n;
+                          if (deg == 0 || deg == c1 || deg == c2) return t;
+                      }
+                  return cur;
+              }
+
+              void buildPattern (const ScaleDef& sc, float density, bool mutate, bool cadence)
+              {
+                  const int n = sc.n;
+                  const int c1 = (int) std::lround (n * 2.0 / 7.0);
+                  const int c2 = (int) std::lround (n * 4.0 / 7.0);
+                  const int lo = -(n / 2) - 1, hi = n + 1;
+
+                  if (mutate)
+                  {
+                      for (int k = 0; k < 3; ++k)
+                      {
+                          const int s = rnd.nextInt (16);
+                          if (pat[s] != REST) pat[s] = juce::jlimit (lo, hi, pat[s] + (rnd.nextBool() ? 1 : -1));
+                      }
+                  }
+                  else
+                  {
+                      for (int i = 0; i < 16; ++i) { pat[i] = REST; len[i] = 1; }
+                      static const int mv[9] = { -2, -1, -1, 0, 1, 1, 2, 3, -3 };
+                      const int starts[3] = { 0, c1, c2 };
+                      int cur = starts[rnd.nextInt (3)];
+                      int s = 0;
+                      while (s < 16)
+                      {
+                          const bool strong = (s % 4 == 0), beat = (s % 2 == 0);
+                          const float p = strong ? 0.55f + 0.45f * density
+                                                 : beat ? 0.30f + 0.60f * density
+                                                        : 0.04f + 0.50f * density * density;
+                          if (s == 0 || rnd.nextFloat() < p)
+                          {
+                              cur = juce::jlimit (lo, hi, cur + mv[rnd.nextInt (9)]);
+                              if (strong) cur = snapChord (cur, n, c1, c2);
+                              int L = (beat && rnd.nextFloat() < 0.4f) ? 2 : 1;
+                              if (strong && rnd.nextFloat() < 0.2f) L = 3;
+                              L = juce::jmin (L, 16 - s);
+                              pat[s] = cur; len[s] = L;
+                              s += L;
+                          }
+                          else
+                              ++s;
+                      }
+                  }
+
+                  if (cadence)
+                  {
+                      pat[12] = 0; len[12] = 4;
+                      pat[13] = pat[14] = pat[15] = REST;
+                  }
+              }
+          };
+
+          } // namespace rm
+          EOF
+          cat > RagaMuse/Source/Plugin.cpp <<'EOF'
+          #include "Engine.h"
+
+          using namespace juce;
+
+          //==============================================================================
+          static AudioProcessorValueTreeState::ParameterLayout makeLayout()
+          {
+              std::vector<std::unique_ptr<RangedAudioParameter>> p;
+
+              StringArray inst, roots, scales;
+              for (auto& i : rm::kInst) inst.add (i.name);
+              for (auto* n : rm::kNoteNames) roots.add (n);
+              for (int i = 0; i < rm::kNumScales; ++i) scales.add (rm::scaleLabel (i));
+
+              auto f = [&] (const char* id, const char* name, float lo, float hi, float def)
+              {
+                  p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { id, 1 }, name, NormalisableRange<float> (lo, hi), def));
+              };
+
+              p.push_back (std::make_unique<AudioParameterChoice> (ParameterID { "inst", 1 }, "Instrument", inst, 4));
+              f ("melody", "Melody", 0.0f, 1.0f, 0.7f);
+              f ("vocal", "Vocal", 0.0f, 1.0f, 1.0f);
+              f ("density", "Density", 0.0f, 1.0f, 0.6f);
+              f ("follow", "Follow", 0.0f, 1.0f, 0.5f);
+              f ("space", "Space", 0.0f, 1.0f, 0.3f);
+              f ("drone", "Drone", 0.0f, 1.0f, 0.0f);
+              p.push_back (std::make_unique<AudioParameterInt> (ParameterID { "octave", 1 }, "Octave", -2, 2, 0));
+              p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "auto", 1 }, "Auto Detect", true));
+              p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "host", 1 }, "Host BPM", false));
+              p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "on", 1 }, "Melody On", true));
+              p.push_back (std::make_unique<AudioParameterChoice> (ParameterID { "mroot", 1 }, "Manual Root", roots, 0));
+              p.push_back (std::make_unique<AudioParameterChoice> (ParameterID { "mscale", 1 }, "Manual Scale", scales, 0));
+              f ("mbpm", "Manual BPM", 50.0f, 200.0f, 100.0f);
+
+              return { p.begin(), p.end() };
+          }
+
+          //==============================================================================
+          class RagaMuseProcessor : public AudioProcessor
+          {
+          public:
+              struct Rec { double beat; int note; float vel; double len; };
+
+              RagaMuseProcessor()
+                  : AudioProcessor (BusesProperties().withInput ("Input", AudioChannelSet::stereo(), true)
+                                                     .withOutput ("Output", AudioChannelSet::stereo(), true)),
+                    apvts (*this, nullptr, "RAGAMUSE", makeLayout())
+              {
+                  pInst = apvts.getRawParameterValue ("inst");
+                  pMelody = apvts.getRawParameterValue ("melody");
+                  pVocal = apvts.getRawParameterValue ("vocal");
+                  pDensity = apvts.getRawParameterValue ("density");
+                  pFollow = apvts.getRawParameterValue ("follow");
+                  pSpace = apvts.getRawParameterValue ("space");
+                  pDrone = apvts.getRawParameterValue ("drone");
+                  pOctave = apvts.getRawParameterValue ("octave");
+                  pAuto = apvts.getRawParameterValue ("auto");
+                  pHost = apvts.getRawParameterValue ("host");
+                  pOn = apvts.getRawParameterValue ("on");
+                  pRoot = apvts.getRawParameterValue ("mroot");
+                  pScale = apvts.getRawParameterValue ("mscale");
+                  pBpm = apvts.getRawParameterValue ("mbpm");
+                  recs.reserve (700);
+              }
+
+              const String getName() const override { return "Raga Muse"; }
+              bool acceptsMidi() const override { return false; }
+              bool producesMidi() const override { return false; }
+              bool isMidiEffect() const override { return false; }
+              double getTailLengthSeconds() const override { return 3.0; }
+              int getNumPrograms() override { return 1; }
+              int getCurrentProgram() override { return 0; }
+              void setCurrentProgram (int) override {}
+              const String getProgramName (int) override { return {}; }
+              void changeProgramName (int, const String&) override {}
+              bool hasEditor() const override { return true; }
+              AudioProcessorEditor* createEditor() override;
+
+              bool isBusesLayoutSupported (const BusesLayout& l) const override
+              {
+                  const auto o = l.getMainOutputChannelSet();
+                  return (o == AudioChannelSet::stereo() || o == AudioChannelSet::mono()) && o == l.getMainInputChannelSet();
+              }
+
+              void prepareToPlay (double sr, int block) override
+              {
+                  sampleRate = sr;
+                  engine.prepare (sr);
+                  melL.assign ((size_t) jmax (block, 512), 0.0f);
+                  melR.assign ((size_t) jmax (block, 512), 0.0f);
+                  reverb.setSampleRate (sr);
+                  reverb.reset();
+                  analyzer.prepare (sr);
+                  stepCountdown = 0.0; stepIndex = -1;
+                  lastHostStep = std::numeric_limits<long long>::min();
+                  melodyGen.reset();
+                  lastInst = -1; lastRoot = -1; lastScale = -1; wasGenerating = false;
+              }
+
+              void releaseResources() override { analyzer.stopThread (1000); }
+
+              void getStateInformation (MemoryBlock& dest) override
+              {
+                  auto state = apvts.copyState();
+                  std::unique_ptr<XmlElement> xml (state.createXml());
+                  copyXmlToBinary (*xml, dest);
+              }
+
+              void setStateInformation (const void* data, int size) override
+              {
+                  std::unique_ptr<XmlElement> xml (getXmlFromBinary (data, size));
+                  if (xml != nullptr && xml->hasTagName (apvts.state.getType()))
+                      apvts.replaceState (ValueTree::fromXml (*xml));
+              }
+
+              void processBlock (AudioBuffer<float>& buffer, MidiBuffer&) override
+              {
+                  ScopedNoDenormals noDenormals;
+                  const int nCh = buffer.getNumChannels();
+                  const int total = buffer.getNumSamples();
+                  if (nCh < 1 || total < 1) return;
+
+                  const bool autoMode = pAuto->load() > 0.5f;
+                  const bool hostSync = pHost->load() > 0.5f;
+                  const bool melodyOn = pOn->load() > 0.5f;
+
+                  int root, scale; double bpm; bool ready;
+                  if (autoMode)
+                  {
+                      root = analyzer.keyRoot.load();
+                      scale = analyzer.scaleIdx.load();
+                      bpm = (double) analyzer.bpm.load();
+                      ready = analyzer.progress.load() >= 1.0f;
+                  }
+                  else
+                  {
+                      root = (int) pRoot->load();
+                      scale = (int) pScale->load();
+                      bpm = (double) pBpm->load();
+                      ready = true;
+                  }
+                  root = jlimit (0, 11, root);
+                  scale = jlimit (0, rm::kNumScales - 1, scale);
+
+                  double hostBpm = 0.0, hostPpq = 0.0; bool hostPlaying = false;
+                  if (hostSync)
+                      if (auto* ph = getPlayHead())
+                          if (auto pos = ph->getPosition())
+                          {
+                              if (auto b = pos->getBpm()) hostBpm = *b;
+                              if (auto q = pos->getPpqPosition()) hostPpq = *q;
+                              hostPlaying = pos->getIsPlaying();
+                          }
+                  if (hostSync && hostBpm > 0.0) bpm = hostBpm;
+                  bpm = jlimit (40.0, 220.0, bpm);
+                  const bool gridFromHost = hostSync && hostBpm > 0.0 && hostPlaying;
+                  if (! gridFromHost) lastHostStep = std::numeric_limits<long long>::min();
+
+                  dispRoot.store (root); dispScale.store (scale); dispBpm.store (bpm); dispReady.store (ready);
+
+                  const int instIdx = jlimit (0, rm::kNumInst - 1, (int) pInst->load());
+                  if (instIdx != lastInst) { engine.allNotesOff(); engine.setInstrument (instIdx); melodyGen.reset(); lastInst = instIdx; }
+                  const rm::InstDef* def = &rm::kInst[instIdx];
+
+                  if (root != lastRoot || scale != lastScale) { melodyGen.forceNew(); lastRoot = root; lastScale = scale; }
+
+                  const bool generate = melodyOn && ready;
+                  if (! generate && wasGenerating) { engine.allNotesOff(); melodyGen.reset(); }
+                  wasGenerating = generate;
+
+                  engine.setDrone (ready ? pDrone->load() : 0.0f, 36 + root);
+
+                  const float density = pDensity->load(), follow = pFollow->load();
+                  const int octShift = (int) pOctave->load();
+                  const float vocalGain = pVocal->load(), melGain = pMelody->load() * 1.4f;
+                  const float vocalNow = analyzer.vocalMidi.load();
+                  const double stepLen = sampleRate * 60.0 / bpm * 0.5;
+
+                  Reverb::Parameters rp;
+                  rp.roomSize = 0.55f; rp.damping = 0.45f; rp.width = 1.0f; rp.freezeMode = 0.0f;
+                  rp.wetLevel = pSpace->load() * 0.55f;
+                  rp.dryLevel = 1.0f - pSpace->load() * 0.3f;
+                  reverb.setParameters (rp);
+
+                  float* L = buffer.getWritePointer (0);
+                  float* R = nCh > 1 ? buffer.getWritePointer (1) : nullptr;
+                  const int chunk = (int) melL.size();
+
+                  for (int done = 0; done < total; done += chunk)
+                  {
+                      const int n = jmin (chunk, total - done);
+                      for (int i = 0; i < n; ++i)
+                      {
+                          const int idx = done + i;
+                          const float inL = L[idx];
+                          const float inR = R != nullptr ? R[idx] : inL;
+                          analyzer.pushSample (0.5f * (inL + inR));
+
+                          bool trig = false;
+                          if (gridFromHost)
+                          {
+                              const double ppq = hostPpq + (double) idx * bpm / (60.0 * sampleRate);
+                              const long long st = (long long) std::floor (ppq * 2.0);
+                              if (st != lastHostStep) { lastHostStep = st; stepIndex = st; trig = true; }
+                          }
+                          else
+                          {
+                              if (stepCountdown <= 0.0) { stepCountdown += stepLen; ++stepIndex; trig = true; }
+                              stepCountdown -= 1.0;
+                          }
+
+                          if (trig && generate)
+                          {
+                              int note = 0, len = 1; float vel = 0.8f;
+                              const bool on = melodyGen.step (engine, stepIndex, root, scale, density, follow, vocalNow, octShift, *def, note, vel, len);
+                              if (stepIndex % 2 == 0) beatCounter.fetch_add (1);
+                              if (on)
+                              {
+                                  lastNote.store (note);
+                                  noteCounter.fetch_add (1);
+                                  record ((double) stepIndex * 0.5, note, vel, (double) len * 0.5);
+                              }
+                          }
+                          melL[(size_t) i] = engine.tick();
+                      }
+
+                      std::copy (melL.begin(), melL.begin() + n, melR.begin());
+                      reverb.processStereo (melL.data(), melR.data(), n);
+
+                      for (int i = 0; i < n; ++i)
+                      {
+                          const int idx = done + i;
+                          const float ml = std::tanh (melL[(size_t) i] * melGain);
+                          const float mr = std::tanh (melR[(size_t) i] * melGain);
+                          L[idx] = L[idx] * vocalGain + ml;
+                          if (R != nullptr) R[idx] = R[idx] * vocalGain + mr;
+                      }
+                  }
+              }
+
+              String exportMidi()
+              {
+                  std::vector<Rec> copy;
+                  {
+                      const SpinLock::ScopedLockType sl (recLock);
+                      copy = recs;
+                  }
+                  if (copy.empty()) return "Nothing to export yet - let the melody play first";
+
+                  double maxB = 0.0;
+                  for (auto& r : copy) maxB = jmax (maxB, r.beat);
+                  const double minB = jmax (0.0, maxB - 32.0);
+                  const int tpq = 480;
+
+                  MidiMessageSequence seq;
+                  seq.addEvent (MidiMessage::tempoMetaEvent ((int) (60000000.0 / jmax (30.0, dispBpm.load()))));
+                  for (auto& r : copy)
+                  {
+                      if (r.beat < minB) continue;
+                      const double t = (r.beat - minB) * tpq;
+                      auto on = MidiMessage::noteOn (1, r.note, (uint8) jlimit (1, 127, (int) (r.vel * 127.0f)));
+                      on.setTimeStamp (t);
+                      seq.addEvent (on);
+                      auto off = MidiMessage::noteOff (1, r.note);
+                      off.setTimeStamp (t + r.len * tpq * 0.95);
+                      seq.addEvent (off);
+                  }
+                  seq.sort();
+                  seq.updateMatchedPairs();
+
+                  MidiFile mf;
+                  mf.setTicksPerQuarterNote (tpq);
+                  mf.addTrack (seq);
+                  auto f = File::getSpecialLocation (File::userDesktopDirectory).getNonexistentChildFile ("RagaMuse_melody", ".mid");
+                  FileOutputStream os (f);
+                  if (! os.openedOk()) return "Could not write the MIDI file";
+                  os.setPosition (0);
+                  os.truncate();
+                  mf.writeTo (os);
+                  return "Saved to Desktop: " + f.getFileName();
+              }
+
+              AudioProcessorValueTreeState apvts;
+              rm::Analyzer analyzer;
+              std::atomic<int> dispRoot { 0 }, dispScale { 0 }, beatCounter { 0 }, noteCounter { 0 }, lastNote { 60 };
+              std::atomic<double> dispBpm { 100.0 };
+              std::atomic<bool> dispReady { false };
+
+          private:
+              void record (double beat, int note, float vel, double len)
+              {
+                  if (! recLock.tryEnter()) return;
+                  if (recs.size() >= 600) recs.erase (recs.begin());
+                  recs.push_back ({ beat, note, vel, len });
+                  recLock.exit();
+              }
+
+              std::atomic<float> *pInst, *pMelody, *pVocal, *pDensity, *pFollow, *pSpace, *pDrone, *pOctave,
+                                 *pAuto, *pHost, *pOn, *pRoot, *pScale, *pBpm;
+
+              rm::Engine engine;
+              rm::MelodyGen melodyGen;
+              Reverb reverb;
+              std::vector<float> melL, melR;
+              double sampleRate = 44100.0, stepCountdown = 0.0;
+              long long stepIndex = -1, lastHostStep = 0;
+              int lastInst = -1, lastRoot = -1, lastScale = -1;
+              bool wasGenerating = false;
+
+              SpinLock recLock;
+              std::vector<Rec> recs;
+
+              JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (RagaMuseProcessor)
+          };
+
+          //==============================================================================
+          namespace col
+          {
+              const Colour brass (0xffd4a24c), brassLight (0xfff2d38a), brassDark (0xff8a5f1e),
+                           cream (0xfff3e6c8), ember (0xffe0642b), teal (0xff3fa796),
+                           dark (0xff2a140b), panelTop (0xff4d2815), panelBot (0xff2e170c);
+          }
+
+          class MuseLAF : public LookAndFeel_V4
+          {
+          public:
+              MuseLAF()
+              {
+                  setColour (Slider::textBoxTextColourId, col::cream);
+                  setColour (Slider::textBoxOutlineColourId, Colours::transparentBlack);
+                  setColour (Slider::textBoxBackgroundColourId, Colours::transparentBlack);
+                  setColour (Slider::thumbColourId, col::brass);
+                  setColour (Slider::trackColourId, col::ember);
+                  setColour (Slider::backgroundColourId, col::dark);
+                  setColour (ComboBox::backgroundColourId, col::dark);
+                  setColour (ComboBox::textColourId, col::cream);
+                  setColour (ComboBox::outlineColourId, col::brassDark);
+                  setColour (ComboBox::arrowColourId, col::brass);
+                  setColour (PopupMenu::backgroundColourId, col::dark);
+                  setColour (PopupMenu::textColourId, col::cream);
+                  setColour (PopupMenu::highlightedBackgroundColourId, col::brassDark);
+                  setColour (TextButton::textColourOffId, col::cream);
+                  setColour (TextButton::textColourOnId, col::dark);
+                  setColour (ToggleButton::textColourId, col::cream);
+              }
+
+              void drawRotarySlider (Graphics& g, int x, int y, int w, int h, float pos, float startA, float endA, Slider&) override
+              {
+                  auto r = Rectangle<float> ((float) x, (float) y, (float) w, (float) h).reduced (4.0f);
+                  const float d = jmin (r.getWidth(), r.getHeight());
+                  const auto c = r.getCentre();
+                  r = Rectangle<float> (d, d).withCentre (c);
+                  const float a = startA + pos * (endA - startA);
+
+                  Path track;
+                  track.addCentredArc (c.x, c.y, d * 0.5f - 2.0f, d * 0.5f - 2.0f, 0.0f, startA, endA, true);
+                  g.setColour (Colours::black.withAlpha (0.55f));
+                  g.strokePath (track, PathStrokeType (3.5f));
+                  Path val;
+                  val.addCentredArc (c.x, c.y, d * 0.5f - 2.0f, d * 0.5f - 2.0f, 0.0f, startA, a, true);
+                  g.setColour (col::ember);
+                  g.strokePath (val, PathStrokeType (3.5f));
+
+                  auto body = r.reduced (d * 0.14f);
+                  g.setGradientFill (ColourGradient (col::brassLight, c.x - d * 0.2f, c.y - d * 0.25f,
+                                                     col::brassDark, c.x + d * 0.3f, c.y + d * 0.35f, true));
+                  g.fillEllipse (body);
+                  g.setColour (Colours::black.withAlpha (0.6f));
+                  g.drawEllipse (body, 1.5f);
+                  g.setColour (Colours::white.withAlpha (0.15f));
+                  g.drawEllipse (body.reduced (d * 0.08f), 1.0f);
+
+                  Path p;
+                  p.addRoundedRectangle (-2.0f, -body.getHeight() * 0.46f, 4.0f, body.getHeight() * 0.3f, 1.5f);
+                  g.setColour (col::dark);
+                  g.fillPath (p, AffineTransform::rotation (a).translated (c.x, c.y));
+              }
+
+              void drawButtonBackground (Graphics& g, Button& b, const Colour&, bool highlighted, bool down) override
+              {
+                  auto r = b.getLocalBounds().toFloat().reduced (1.0f);
+                  const bool on = b.getToggleState();
+                  Colour top = on ? col::brassLight : Colour (0xff5c3019);
+                  Colour bot = on ? col::brass : Colour (0xff3a1d0e);
+                  if (highlighted) { top = top.brighter (0.15f); bot = bot.brighter (0.15f); }
+                  if (down) { top = top.darker (0.2f); bot = bot.darker (0.2f); }
+                  g.setGradientFill (ColourGradient (top, 0.0f, r.getY(), bot, 0.0f, r.getBottom(), false));
+                  g.fillRoundedRectangle (r, 6.0f);
+                  g.setColour (col::brassDark);
+                  g.drawRoundedRectangle (r, 6.0f, 1.5f);
+              }
+
+              void drawToggleButton (Graphics& g, ToggleButton& b, bool highlighted, bool) override
+              {
+                  auto r = b.getLocalBounds().toFloat().reduced (1.0f);
+                  g.setColour (highlighted ? Colour (0xff3a1d0e) : Colour (0xff2f170b));
+                  g.fillRoundedRectangle (r, 13.0f);
+                  g.setColour (col::brassDark);
+                  g.drawRoundedRectangle (r, 13.0f, 1.5f);
+                  const bool on = b.getToggleState();
+                  auto lamp = Rectangle<float> (r.getX() + 7.0f, r.getCentreY() - 6.0f, 12.0f, 12.0f);
+                  if (on)
+                  {
+                      g.setColour (col::ember.withAlpha (0.35f));
+                      g.fillEllipse (lamp.expanded (4.0f));
+                  }
+                  g.setColour (on ? col::ember : Colour (0xff1a0b05));
+                  g.fillEllipse (lamp);
+                  g.setColour (col::brass);
+                  g.drawEllipse (lamp, 1.2f);
+                  g.setColour (col::cream);
+                  g.setFont (Font (FontOptions (13.0f)));
+                  g.drawText (b.getButtonText(), r.withTrimmedLeft (24.0f), Justification::centredLeft);
+              }
+          };
+
+          //==============================================================================
+          class RagaMuseEditor : public AudioProcessorEditor, private Timer
+          {
+          public:
+              explicit RagaMuseEditor (RagaMuseProcessor& p) : AudioProcessorEditor (&p), proc (p)
+              {
+                  setLookAndFeel (&laf);
+                  setSize (900, 640);
+
+                  const char* ids[7] = { "melody", "vocal", "density", "follow", "space", "drone", "octave" };
+                  for (int i = 0; i < 7; ++i)
+                  {
+                      auto& s = knobs[i];
+                      s.setSliderStyle (Slider::RotaryHorizontalVerticalDrag);
+                      s.setRotaryParameters (MathConstants<float>::pi * 1.2f, MathConstants<float>::pi * 2.8f, true);
+                      s.setTextBoxStyle (Slider::TextBoxBelow, false, 74, 16);
+                      addAndMakeVisible (s);
+                      knobAtt[i] = std::make_unique<AudioProcessorValueTreeState::SliderAttachment> (proc.apvts, ids[i], s);
+                  }
+
+                  for (int i = 0; i < rm::kNumInst; ++i)
+                  {
+                      auto& b = instBtn[i];
+                      b.setButtonText (rm::kInst[i].name);
+                      b.setRadioGroupId (1);
+                      b.setClickingTogglesState (true);
+                      addAndMakeVisible (b);
+                      b.onClick = [this, i]
+                      {
+                          if (auto* prm = proc.apvts.getParameter ("inst"))
+                          {
+                              prm->beginChangeGesture();
+                              prm->setValueNotifyingHost (prm->convertTo0to1 ((float) i));
+                              prm->endChangeGesture();
+                          }
+                      };
+                  }
+
+                  tAuto.setButtonText ("Auto Detect");
+                  tHost.setButtonText ("Host BPM");
+                  tOn.setButtonText ("Melody On");
+                  for (auto* t : { &tAuto, &tHost, &tOn }) addAndMakeVisible (*t);
+                  autoAtt = std::make_unique<AudioProcessorValueTreeState::ButtonAttachment> (proc.apvts, "auto", tAuto);
+                  hostAtt = std::make_unique<AudioProcessorValueTreeState::ButtonAttachment> (proc.apvts, "host", tHost);
+                  onAtt = std::make_unique<AudioProcessorValueTreeState::ButtonAttachment> (proc.apvts, "on", tOn);
+
+                  StringArray roots, scales;
+                  for (auto* n : rm::kNoteNames) roots.add (n);
+                  for (int i = 0; i < rm::kNumScales; ++i) scales.add (rm::scaleLabel (i));
+                  rootBox.addItemList (roots, 1);
+                  scaleBox.addItemList (scales, 1);
+                  addAndMakeVisible (rootBox);
+                  addAndMakeVisible (scaleBox);
+                  rootAtt = std::make_unique<AudioProcessorValueTreeState::ComboBoxAttachment> (proc.apvts, "mroot", rootBox);
+                  scaleAtt = std::make_unique<AudioProcessorValueTreeState::ComboBoxAttachment> (proc.apvts, "mscale", scaleBox);
+
+                  bpmSlider.setSliderStyle (Slider::LinearHorizontal);
+                  bpmSlider.setTextBoxStyle (Slider::TextBoxRight, false, 64, 20);
+                  bpmSlider.setTextValueSuffix (" BPM");
+                  addAndMakeVisible (bpmSlider);
+                  bpmAtt = std::make_unique<AudioProcessorValueTreeState::SliderAttachment> (proc.apvts, "mbpm", bpmSlider);
+
+                  resetBtn.setButtonText ("Re-listen");
+                  resetBtn.onClick = [this] { proc.analyzer.requestReset(); };
+                  addAndMakeVisible (resetBtn);
+
+                  exportBtn.setButtonText ("Export MIDI");
+                  exportBtn.onClick = [this] { status = proc.exportMidi(); statusUntil = Time::getMillisecondCounter() + 6000; };
+                  addAndMakeVisible (exportBtn);
+
+                  startTimerHz (30);
+              }
+
+              ~RagaMuseEditor() override { stopTimer(); setLookAndFeel (nullptr); }
+
+              void resized() override
+              {
+                  for (int i = 0; i < 7; ++i) knobs[i].setBounds (36 + i * 98, 510, 94, 110);
+
+                  // instrument rows
+                  for (int i = 0; i < 4; ++i) instBtn[i].setBounds (140 + i * 112, 378, 104, 30);
+                  for (int i = 4; i < rm::kNumInst; ++i) instBtn[i].setBounds (140 + (i - 4) * 112, 418, 104, 30);
+
+                  tAuto.setBounds (615, 240, 126, 28);
+                  tHost.setBounds (747, 240, 126, 28);
+                  tOn.setBounds (615, 274, 126, 28);
+                  resetBtn.setBounds (747, 274, 126, 28);
+                  rootBox.setBounds (615, 308, 66, 24);
+                  scaleBox.setBounds (687, 308, 186, 24);
+                  bpmSlider.setBounds (615, 334, 258, 20);
+
+                  exportBtn.setBounds (748, 520, 122, 34);
+              }
+
+              void paint (Graphics& g) override
+              {
+                  const float W = (float) getWidth(), H = (float) getHeight();
+
+                  g.setGradientFill (ColourGradient (Colour (0xff3d2115), 0.0f, 0.0f, Colour (0xff1b0c06), 0.0f, H, false));
+                  g.fillAll();
+                  Random rr (7);
+                  for (int y = 0; y < getHeight(); y += 3)
+                  {
+                      g.setColour ((rr.nextBool() ? Colours::black : Colours::white).withAlpha (rr.nextFloat() * 0.05f));
+                      g.drawHorizontalLine (y, 0.0f, W);
+                  }
+                  g.setColour (col::brass);
+                  g.drawRoundedRectangle (Rectangle<float> (0, 0, W, H).reduced (5.0f), 10.0f, 2.5f);
+                  g.setColour (col::brass.withAlpha (0.35f));
+                  g.drawRoundedRectangle (Rectangle<float> (0, 0, W, H).reduced (11.0f), 8.0f, 1.0f);
+
+                  // title
+                  g.setColour (col::brassLight);
+                  g.setFont (Font (FontOptions ("Georgia", 36.0f, Font::bold)));
+                  g.drawText ("RAGA MUSE", 0, 14, getWidth(), 42, Justification::centred);
+                  g.setColour (col::brass.withAlpha (0.85f));
+                  g.setFont (Font (FontOptions ("Georgia", 13.0f, Font::italic)));
+                  g.drawText ("sing it  -  it plays back  -  western & indian instruments", 0, 52, getWidth(), 18, Justification::centred);
+                  drawMandala (g, 70.0f, 40.0f, 24.0f);
+                  drawMandala (g, W - 70.0f, 40.0f, 24.0f);
+
+                  const bool autoMode = *proc.apvts.getRawParameterValue ("auto") > 0.5f;
+                  const int root = proc.dispRoot.load(), scale = proc.dispScale.load();
+                  const bool ready = proc.dispReady.load();
+                  const float progress = proc.analyzer.progress.load();
+                  const auto& sc = rm::kScales[jlimit (0, rm::kNumScales - 1, scale)];
+
+                  // ---- reading panel
+                  panel (g, { 20, 80, 575, 128 }, "WHAT IT HEARS");
+                  if (autoMode && ! ready)
+                  {
+                      g.setColour (col::cream);
+                      g.setFont (Font (FontOptions ("Georgia", 26.0f, Font::bold)));
+                      g.drawText ("Listening to your vocal...", 40, 112, 360, 34, Justification::centredLeft);
+                      g.setFont (Font (FontOptions (13.0f)));
+                      g.setColour (col::cream.withAlpha (0.8f));
+                      g.drawText ("Sing or play the vocal through this mixer track.", 40, 146, 400, 18, Justification::centredLeft);
+                      // sitar-string style progress line
+                      const float x0 = 40.0f, x1 = 400.0f, y = 178.0f;
+                      g.setColour (Colours::black.withAlpha (0.5f));
+                      g.drawLine (x0, y, x1, y, 3.0f);
+                      g.setColour (col::brassLight);
+                      g.drawLine (x0, y, x0 + (x1 - x0) * progress, y, 3.0f);
+                      g.fillEllipse (x0 + (x1 - x0) * progress - 5.0f, y - 5.0f, 10.0f, 10.0f);
+                  }
+                  else
+                  {
+                      g.setColour (col::brassLight);
+                      g.setFont (Font (FontOptions ("Georgia", 34.0f, Font::bold)));
+                      g.drawText (String (rm::kNoteNames[root]) + " " + String (sc.name), 40, 108, 400, 42, Justification::centredLeft);
+                      g.setColour (col::cream);
+                      g.setFont (Font (FontOptions ("Georgia", 15.0f, Font::italic)));
+                      g.drawText (sc.raga[0] != 0 ? "Raga / thaat: " + String (sc.raga) : String (autoMode ? "Auto detected" : "Manual"), 40, 150, 400, 20, Justification::centredLeft);
+                  }
+                  g.setColour (col::brassLight);
+                  g.setFont (Font (FontOptions ("Georgia", 34.0f, Font::bold)));
+                  g.drawText (String (roundToInt (proc.dispBpm.load())), 440, 104, 80, 42, Justification::centredRight);
+                  g.setFont (Font (FontOptions (13.0f, Font::bold)));
+                  g.setColour (col::brass);
+                  g.drawText ("BPM", 524, 120, 60, 20, Justification::centredLeft);
+
+                  const float vm = proc.analyzer.vocalMidi.load();
+                  g.setColour (col::cream.withAlpha (0.85f));
+                  g.setFont (Font (FontOptions (13.0f)));
+                  g.drawText ("Vocal now: " + (vm > 0.0f ? MidiMessage::getMidiNoteName (roundToInt (vm), true, true, 3) : String ("-")),
+                              440, 150, 150, 18, Justification::centredRight);
+                  const float lvl = jlimit (0.0f, 1.0f, proc.analyzer.level.load() * 4.0f);
+                  g.setColour (Colours::black.withAlpha (0.5f));
+                  g.fillRoundedRectangle (440.0f, 176.0f, 140.0f, 8.0f, 4.0f);
+                  g.setColour (lvl > 0.85f ? col::ember : col::teal);
+                  g.fillRoundedRectangle (440.0f, 176.0f, 140.0f * lvl, 8.0f, 4.0f);
+
+                  // ---- tabla pulse
+                  panel (g, { 610, 80, 270, 128 }, "TEMPO");
+                  {
+                      const float cx = 745.0f, cy = 148.0f, rad = 44.0f;
+                      g.setColour (col::ember.withAlpha (0.25f * pulse));
+                      g.fillEllipse (cx - rad - 10.0f * pulse, cy - rad - 10.0f * pulse, (rad + 10.0f * pulse) * 2.0f, (rad + 10.0f * pulse) * 2.0f);
+                      g.setGradientFill (ColourGradient (Colour (0xfff0dfb8), cx - 20.0f, cy - 24.0f, Colour (0xffb68a4a), cx + 30.0f, cy + 40.0f, true));
+                      g.fillEllipse (cx - rad, cy - rad, rad * 2.0f, rad * 2.0f);
+                      g.setColour (Colour (0xff3a1d0e));
+                      g.drawEllipse (cx - rad, cy - rad, rad * 2.0f, rad * 2.0f, 3.0f);
+                      for (int i = 0; i < 16; ++i)
+                      {
+                          const float a = i * MathConstants<float>::twoPi / 16.0f;
+                          g.fillEllipse (cx + std::sin (a) * (rad - 5.0f) - 2.0f, cy - std::cos (a) * (rad - 5.0f) - 2.0f, 4.0f, 4.0f);
+                      }
+                      const float sr = 19.0f + 3.0f * pulse;
+                      g.setGradientFill (ColourGradient (Colour (0xff3b3b3b), cx - 6.0f, cy - 8.0f, Colour (0xff050505), cx + 10.0f, cy + 14.0f, true));
+                      g.fillEllipse (cx - sr, cy - sr, sr * 2.0f, sr * 2.0f);
+                  }
+
+                  // ---- keyboard
+                  panel (g, { 20, 215, 575, 140 }, "THE SCALE  -  lit keys are the notes it plays");
+                  bool inScale[12] = {};
+                  for (int k = 0; k < sc.n; ++k) inScale[(root + sc.iv[k]) % 12] = true;
+                  drawKeys (g, { 40, 276, 535, 70 }, inScale, root, ready || ! autoMode);
+
+                  // ---- controls panel
+                  panel (g, { 610, 215, 270, 140 }, "CONTROL");
+
+                  // ---- instruments
+                  panel (g, { 20, 365, 860, 94 }, "INSTRUMENT");
+                  g.setColour (col::brassLight);
+                  g.setFont (Font (FontOptions ("Georgia", 15.0f, Font::bold)));
+                  g.drawText ("WESTERN", 34, 378, 100, 30, Justification::centredLeft);
+                  g.setColour (col::ember.brighter (0.2f));
+                  g.drawText ("INDIAN", 34, 418, 100, 30, Justification::centredLeft);
+
+                  // ---- knobs
+                  panel (g, { 20, 468, 700, 160 }, "MIX & FEEL");
+                  const char* names[7] = { "MELODY", "VOCAL", "DENSITY", "FOLLOW", "SPACE", "DRONE", "OCTAVE" };
+                  g.setColour (col::cream);
+                  g.setFont (Font (FontOptions (12.0f, Font::bold)));
+                  for (int i = 0; i < 7; ++i) g.drawText (names[i], 36 + i * 98, 494, 94, 16, Justification::centred);
+
+                  panel (g, { 735, 468, 145, 160 }, "MIDI");
+                  g.setColour (col::cream.withAlpha (0.85f));
+                  g.setFont (Font (FontOptions (12.0f)));
+                  const bool showStatus = Time::getMillisecondCounter() < statusUntil;
+                  g.drawFittedText (showStatus ? status : String ("Saves the last 8 bars to your Desktop. Drag it into the FL piano roll."),
+                                    745, 562, 126, 60, Justification::topLeft, 4);
+              }
+
+          private:
+              RagaMuseProcessor& proc;
+              MuseLAF laf;
+              Slider knobs[7];
+              std::unique_ptr<AudioProcessorValueTreeState::SliderAttachment> knobAtt[7];
+              TextButton instBtn[rm::kNumInst], resetBtn, exportBtn;
+              ToggleButton tAuto, tHost, tOn;
+              std::unique_ptr<AudioProcessorValueTreeState::ButtonAttachment> autoAtt, hostAtt, onAtt;
+              ComboBox rootBox, scaleBox;
+              std::unique_ptr<AudioProcessorValueTreeState::ComboBoxAttachment> rootAtt, scaleAtt;
+              Slider bpmSlider;
+              std::unique_ptr<AudioProcessorValueTreeState::SliderAttachment> bpmAtt;
+
+              float pulse = 0.0f, glow = 0.0f;
+              int lastBeat = 0, lastNoteCount = 0, glowPc = 0;
+              String status;
+              uint32 statusUntil = 0;
+
+              void timerCallback() override
+              {
+                  const int cur = jlimit (0, rm::kNumInst - 1, (int) *proc.apvts.getRawParameterValue ("inst"));
+                  for (int i = 0; i < rm::kNumInst; ++i) instBtn[i].setToggleState (i == cur, dontSendNotification);
+
+                  const bool autoMode = *proc.apvts.getRawParameterValue ("auto") > 0.5f;
+                  rootBox.setEnabled (! autoMode);
+                  scaleBox.setEnabled (! autoMode);
+                  bpmSlider.setEnabled (! autoMode);
+
+                  const int bc = proc.beatCounter.load();
+                  if (bc != lastBeat) { lastBeat = bc; pulse = 1.0f; }
+                  pulse *= 0.86f;
+
+                  const int nc = proc.noteCounter.load();
+                  if (nc != lastNoteCount) { lastNoteCount = nc; glow = 1.0f; glowPc = ((proc.lastNote.load() % 12) + 12) % 12; }
+                  glow *= 0.9f;
+                  repaint();
+              }
+
+              static void panel (Graphics& g, Rectangle<int> r, const String& title)
+              {
+                  auto f = r.toFloat();
+                  g.setGradientFill (ColourGradient (col::panelTop, 0.0f, f.getY(), col::panelBot, 0.0f, f.getBottom(), false));
+                  g.fillRoundedRectangle (f, 10.0f);
+                  g.setColour (col::brassDark);
+                  g.drawRoundedRectangle (f, 10.0f, 1.5f);
+                  g.setColour (col::brass.withAlpha (0.9f));
+                  g.setFont (Font (FontOptions (11.0f, Font::bold)));
+                  g.drawText (title, r.getX() + 14, r.getY() + 5, r.getWidth() - 20, 16, Justification::centredLeft);
+              }
+
+              static void drawMandala (Graphics& g, float cx, float cy, float r)
+              {
+                  g.setColour (col::brass.withAlpha (0.7f));
+                  for (int i = 0; i < 8; ++i)
+                  {
+                      Path petal;
+                      petal.addEllipse (-r * 0.17f, -r, r * 0.34f, r * 0.8f);
+                      g.strokePath (petal, PathStrokeType (1.2f), AffineTransform::rotation (i * MathConstants<float>::twoPi / 8.0f).translated (cx, cy));
+                  }
+                  g.drawEllipse (cx - r * 0.25f, cy - r * 0.25f, r * 0.5f, r * 0.5f, 1.2f);
+                  g.drawEllipse (cx - r, cy - r, r * 2.0f, r * 2.0f, 1.0f);
+              }
+
+              void drawKeys (Graphics& g, Rectangle<int> r, const bool inScale[12], int root, bool haveKey)
+              {
+                  static const int whitePc[7] = { 0, 2, 4, 5, 7, 9, 11 };
+                  static const int blackPc[5] = { 1, 3, 6, 8, 10 };
+                  static const int blackAfter[5] = { 0, 1, 3, 4, 5 };
+                  const float kw = (float) r.getWidth() / 7.0f;
+                  const float x0 = (float) r.getX(), y0 = (float) r.getY(), h = (float) r.getHeight();
+
+                  auto centreX = [&] (int pc)
+                  {
+                      for (int i = 0; i < 7; ++i) if (whitePc[i] == pc) return x0 + ((float) i + 0.5f) * kw;
+                      for (int i = 0; i < 5; ++i) if (blackPc[i] == pc) return x0 + ((float) blackAfter[i] + 1.0f) * kw;
+                      return x0;
+                  };
+
+                  // vocal pitch-class bars
+                  for (int pc = 0; pc < 12; ++pc)
+                  {
+                      const float v = proc.analyzer.chroma[pc].load();
+                      const float bh = 4.0f + 26.0f * v;
+                      g.setColour ((haveKey && inScale[pc] ? col::teal : Colour (0xff8a5a3a)).withAlpha (0.35f + 0.65f * v));
+                      g.fillRoundedRectangle (centreX (pc) - 6.0f, y0 - 6.0f - bh, 12.0f, bh, 3.0f);
+                  }
+
+                  auto tint = [&] (int pc, Colour base, Colour lit, Colour rootCol)
+                  {
+                      Colour c = base;
+                      if (haveKey && inScale[pc]) c = lit;
+                      if (haveKey && pc == root) c = rootCol;
+                      if (glow > 0.01f && pc == glowPc) c = c.interpolatedWith (Colours::white, jlimit (0.0f, 1.0f, glow * 0.85f));
+                      return c;
+                  };
+
+                  for (int i = 0; i < 7; ++i)
+                  {
+                      const int pc = whitePc[i];
+                      Rectangle<float> k (x0 + (float) i * kw, y0, kw - 2.0f, h);
+                      g.setColour (tint (pc, Colour (0xfff1e4c3), Colour (0xffe8b84d), Colour (0xffd9552b)));
+                      g.fillRoundedRectangle (k, 4.0f);
+                      g.setColour (col::dark);
+                      g.drawRoundedRectangle (k, 4.0f, 1.0f);
+                      g.setFont (Font (FontOptions (12.0f, Font::bold)));
+                      g.drawText (rm::kNoteNames[pc], k.removeFromBottom (18.0f), Justification::centred);
+                  }
+                  for (int i = 0; i < 5; ++i)
+                  {
+                      const int pc = blackPc[i];
+                      Rectangle<float> k (x0 + ((float) blackAfter[i] + 1.0f) * kw - kw * 0.3f, y0, kw * 0.6f, h * 0.6f);
+                      g.setColour (tint (pc, Colour (0xff1c0e08), Colour (0xff9c6a1c), Colour (0xffb23a18)));
+                      g.fillRoundedRectangle (k, 3.0f);
+                      g.setColour (Colours::black);
+                      g.drawRoundedRectangle (k, 3.0f, 1.0f);
+                  }
+              }
+
+              JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (RagaMuseEditor)
+          };
+
+          AudioProcessorEditor* RagaMuseProcessor::createEditor() { return new RagaMuseEditor (*this); }
+
+          AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new RagaMuseProcessor(); }
+          EOF
+
+      - name: Configure
+        run: cmake -S RagaMuse -B RagaMuse/build -A x64
+
+      - name: Build
+        run: cmake --build RagaMuse/build --config Release --parallel
+
+      - name: Upload plugin
+        uses: actions/upload-artifact@v4
+        with:
+          name: RagaMuse-VST3-Windows
+          path: RagaMuse/build/RagaMuse_artefacts/Release/VST3
+          if-no-files-found: error
