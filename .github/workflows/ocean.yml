@@ -1,0 +1,845 @@
+name: Build Ocean Drift VST3
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Create project files
+        shell: bash
+        run: |
+          mkdir -p Source
+          cat > CMakeLists.txt << 'OD_EOF'
+          cmake_minimum_required(VERSION 3.22)
+          project(OceanDrift VERSION 1.0.0)
+
+          include(FetchContent)
+          FetchContent_Declare(JUCE
+              GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
+              GIT_TAG 8.0.4
+              GIT_SHALLOW TRUE)
+          FetchContent_MakeAvailable(JUCE)
+
+          juce_add_plugin(OceanDrift
+              COMPANY_NAME "MyStudio"
+              PLUGIN_MANUFACTURER_CODE Mstd
+              PLUGIN_CODE Ocdr
+              FORMATS VST3
+              PRODUCT_NAME "Ocean Drift"
+              IS_SYNTH FALSE
+              NEEDS_MIDI_INPUT FALSE
+              NEEDS_MIDI_OUTPUT FALSE
+              IS_MIDI_EFFECT FALSE
+              COPY_PLUGIN_AFTER_BUILD FALSE)
+
+          target_sources(OceanDrift PRIVATE
+              Source/OceanVerb.h
+              Source/PluginProcessor.cpp
+              Source/PluginProcessor.h
+              Source/PluginEditor.cpp
+              Source/PluginEditor.h)
+
+          target_compile_definitions(OceanDrift PUBLIC
+              JUCE_WEB_BROWSER=0
+              JUCE_USE_CURL=0
+              JUCE_VST3_CAN_REPLACE_VST2=0)
+
+          target_link_libraries(OceanDrift
+              PRIVATE juce::juce_audio_utils
+              PUBLIC juce::juce_recommended_config_flags
+                     juce::juce_recommended_lto_flags
+                     juce::juce_recommended_warning_flags)
+          OD_EOF
+          cat > Source/OceanVerb.h << 'OD_EOF'
+          #pragma once
+          #include <vector>
+          #include <cmath>
+          #include <algorithm>
+
+          // Smooth, slowly-moving reverb: 8-line feedback delay network with
+          // Householder mixing, per-line damping and slow delay modulation ("waves").
+          class OceanVerb
+          {
+          public:
+              static constexpr int N = 8;
+
+              void prepare (double sampleRate)
+              {
+                  sr = sampleRate;
+                  const double scale = sr / 44100.0;
+                  static const int base[N] = { 1031, 1187, 1301, 1451, 1607, 1759, 1913, 2063 };
+                  static const int apL[4]  = { 113, 163, 223, 317 };
+                  static const int apR[4]  = { 127, 181, 241, 337 };
+                  const double twoPi = 6.283185307179586;
+
+                  double sum = 0.0;
+                  for (int i = 0; i < N; ++i)
+                  {
+                      baseLen[i] = (float) (base[i] * scale);
+                      sum += baseLen[i];
+                      const int need = (int) std::ceil (baseLen[i]) + 128;
+                      int sz = 1;
+                      while (sz < need) sz <<= 1;
+                      line[i].assign ((size_t) sz, 0.0f);
+                      mask[i] = sz - 1;
+                      phaseInc[i] = (float) (twoPi * (0.11 + 0.037 * i) / sr);   // 0.11 .. 0.37 Hz
+                  }
+                  avgLen = (float) (sum / N);
+
+                  int pdSize = 1;
+                  while (pdSize < (int) (0.3 * sr) + 8) pdSize <<= 1;
+                  pdL.assign ((size_t) pdSize, 0.0f);
+                  pdR.assign ((size_t) pdSize, 0.0f);
+                  pdMask = pdSize - 1;
+
+                  for (int j = 0; j < 4; ++j)
+                  {
+                      allpassL[j].init ((int) (apL[j] * scale));
+                      allpassR[j].init ((int) (apR[j] * scale));
+                  }
+
+                  hpA = 1.0f - std::exp (-(float) twoPi * 90.0f / (float) sr);
+                  smoothCoef = 1.0f - std::exp (-1.0f / (0.02f * (float) sr));
+                  modScale = (float) (12.0 * scale);
+                  reset();
+              }
+
+              void reset()
+              {
+                  for (int i = 0; i < N; ++i)
+                  {
+                      std::fill (line[i].begin(), line[i].end(), 0.0f);
+                      w[i] = 0;
+                      lp[i] = 0.0f;
+                      phase[i] = 6.2831853f * (float) i / (float) N;
+                      g[i] = 0.0f;
+                  }
+                  std::fill (pdL.begin(), pdL.end(), 0.0f);
+                  std::fill (pdR.begin(), pdR.end(), 0.0f);
+                  pdPos = 0;
+                  hpLpL = hpLpR = 0.0f;
+                  for (int j = 0; j < 4; ++j) { allpassL[j].clear(); allpassR[j].clear(); }
+                  gainCounter = 0;
+                  first = true;
+              }
+
+              // tide, depth, waves, spread, mix: 0..1   horizonMs: 0..250
+              void setParams (float tide, float depth, float waves, float horizonMs, float spread, float mix)
+              {
+                  const float rt60 = 0.4f * std::pow (30.0f, tide);                 // 0.4 s .. 12 s
+                  kT     = 6.9078f / (rt60 * (float) sr);
+                  dampT  = 0.05f + 0.85f * depth;                                   // deeper = darker
+                  modT   = waves * modScale;
+                  preT   = std::max (1.0f, horizonMs * 0.001f * (float) sr);
+                  sideT  = spread * 1.5f;
+                  mixT   = mix;
+
+                  if (first)
+                  {
+                      kS = kT; dampS = dampT; modS = modT; preS = preT; sideS = sideT; mixS = mixT;
+                      first = false;
+                  }
+              }
+
+              void process (float* L, float* R, int n)
+              {
+                  const float twoPiF = 6.2831853f;
+                  for (int s = 0; s < n; ++s)
+                  {
+                      kS    += smoothCoef * (kT    - kS);
+                      dampS += smoothCoef * (dampT - dampS);
+                      modS  += smoothCoef * (modT  - modS);
+                      preS  += smoothCoef * (preT  - preS);
+                      sideS += smoothCoef * (sideT - sideS);
+                      mixS  += smoothCoef * (mixT  - mixS);
+
+                      if ((gainCounter++ & 15) == 0)
+                      {
+                          for (int i = 0; i < N; ++i)
+                              g[i] = std::exp (-kS * baseLen[i]);
+                          const float gAvg = std::exp (-kS * avgLen);
+                          injGain = 0.35f * std::pow (std::max (1.0e-4f, 1.0f - gAvg * gAvg), 0.3f) / 0.8f;
+                      }
+
+                      const float dryL = L[s];
+                      const float dryR = R[s];
+
+                      // pre-delay ("horizon")
+                      pdL[(size_t) pdPos] = dryL;
+                      pdR[(size_t) pdPos] = dryR;
+                      float xl = readPd (pdL, preS);
+                      float xr = readPd (pdR, preS);
+                      pdPos = (pdPos + 1) & pdMask;
+
+                      // low cut on the reverb input, then diffusion
+                      hpLpL += hpA * (xl - hpLpL);  xl -= hpLpL;
+                      hpLpR += hpA * (xr - hpLpR);  xr -= hpLpR;
+                      for (int j = 0; j < 4; ++j)
+                      {
+                          xl = allpassL[j].process (xl);
+                          xr = allpassR[j].process (xr);
+                      }
+
+                      // feedback delay network
+                      float z[N];
+                      float sum = 0.0f;
+                      for (int i = 0; i < N; ++i)
+                      {
+                          phase[i] += phaseInc[i];
+                          if (phase[i] > twoPiF) phase[i] -= twoPiF;
+
+                          const float d = baseLen[i] + modS * std::sin (phase[i]);
+                          const float y = readLine (i, d);
+                          lp[i] = (1.0f - dampS) * y + dampS * lp[i];
+                          z[i] = lp[i] * g[i];
+                          sum += z[i];
+                      }
+                      const float fb = (2.0f / (float) N) * sum;
+
+                      for (int i = 0; i < N; ++i)
+                      {
+                          const float inj = ((i & 1) ? xr : xl) * ((i & 2) ? -1.0f : 1.0f) * injGain;
+                          line[i][(size_t) w[i]] = z[i] - fb + inj;
+                          w[i] = (w[i] + 1) & mask[i];
+                      }
+
+                      // decorrelated stereo taps
+                      const float outGain = 0.8f;
+                      float oL = (lp[0] - lp[1] + lp[2] - lp[3] + lp[4] - lp[5] + lp[6] - lp[7]) * outGain;
+                      float oR = (lp[0] + lp[1] - lp[2] - lp[3] + lp[4] + lp[5] - lp[6] - lp[7]) * outGain;
+
+                      const float mid  = 0.5f * (oL + oR);
+                      const float side = 0.5f * (oL - oR) * sideS;
+                      oL = mid + side;
+                      oR = mid - side;
+
+                      const float wetG = std::sin (mixS * 1.5707963f);
+                      const float dryG = std::cos (mixS * 1.5707963f);
+                      L[s] = dryL * dryG + oL * wetG;
+                      R[s] = dryR * dryG + oR * wetG;
+                  }
+              }
+
+          private:
+              struct Allpass
+              {
+                  std::vector<float> buf;
+                  int pos = 0;
+                  float gain = 0.55f;
+                  void init (int len) { buf.assign ((size_t) std::max (1, len), 0.0f); pos = 0; }
+                  void clear() { std::fill (buf.begin(), buf.end(), 0.0f); pos = 0; }
+                  float process (float x)
+                  {
+                      const float d = buf[(size_t) pos];
+                      const float v = x - gain * d;
+                      buf[(size_t) pos] = v;
+                      if (++pos >= (int) buf.size()) pos = 0;
+                      return gain * v + d;
+                  }
+              };
+
+              float readLine (int i, float d) const
+              {
+                  const int di = (int) d;
+                  const float frac = d - (float) di;
+                  const int i0 = w[i] - di;
+                  const auto& b = line[i];
+                  return b[(size_t) (i0 & mask[i])] * (1.0f - frac) + b[(size_t) ((i0 - 1) & mask[i])] * frac;
+              }
+
+              float readPd (const std::vector<float>& b, float d) const
+              {
+                  const int di = (int) d;
+                  const float frac = d - (float) di;
+                  const int i0 = pdPos - di;
+                  return b[(size_t) (i0 & pdMask)] * (1.0f - frac) + b[(size_t) ((i0 - 1) & pdMask)] * frac;
+              }
+
+              double sr = 44100.0;
+              std::vector<float> line[N];
+              int mask[N] {}, w[N] {};
+              float baseLen[N] {}, lp[N] {}, g[N] {}, phase[N] {}, phaseInc[N] {};
+              float avgLen = 1500.0f;
+
+              std::vector<float> pdL, pdR;
+              int pdMask = 0, pdPos = 0;
+              Allpass allpassL[4], allpassR[4];
+              float hpLpL = 0.0f, hpLpR = 0.0f, hpA = 0.01f;
+
+              float kT = 0.0001f, dampT = 0.4f, modT = 0.0f, preT = 1.0f, sideT = 1.0f, mixT = 0.3f;
+              float kS = 0.0001f, dampS = 0.4f, modS = 0.0f, preS = 1.0f, sideS = 1.0f, mixS = 0.3f;
+              float smoothCoef = 0.001f, modScale = 12.0f, injGain = 0.3f;
+              int gainCounter = 0;
+              bool first = true;
+          };
+          OD_EOF
+          cat > Source/PluginProcessor.h << 'OD_EOF'
+          #pragma once
+          #include <juce_audio_processors/juce_audio_processors.h>
+          #include <juce_audio_utils/juce_audio_utils.h>
+          #include "OceanVerb.h"
+
+          class OceanDriftProcessor : public juce::AudioProcessor
+          {
+          public:
+              OceanDriftProcessor();
+              ~OceanDriftProcessor() override = default;
+
+              void prepareToPlay (double sampleRate, int samplesPerBlock) override;
+              void releaseResources() override {}
+              bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
+              void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+
+              juce::AudioProcessorEditor* createEditor() override;
+              bool hasEditor() const override { return true; }
+
+              const juce::String getName() const override { return "Ocean Drift"; }
+              bool acceptsMidi() const override { return false; }
+              bool producesMidi() const override { return false; }
+              bool isMidiEffect() const override { return false; }
+              double getTailLengthSeconds() const override { return 12.0; }
+
+              int getNumPrograms() override { return 1; }
+              int getCurrentProgram() override { return 0; }
+              void setCurrentProgram (int) override {}
+              const juce::String getProgramName (int) override { return {}; }
+              void changeProgramName (int, const juce::String&) override {}
+
+              void getStateInformation (juce::MemoryBlock& destData) override;
+              void setStateInformation (const void* data, int sizeInBytes) override;
+
+              juce::AudioProcessorValueTreeState apvts;
+              std::atomic<float> outLevel { 0.0f };   // read by the editor to animate the sea
+
+          private:
+              static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
+
+              OceanVerb verb;
+
+              JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (OceanDriftProcessor)
+          };
+          OD_EOF
+          cat > Source/PluginProcessor.cpp << 'OD_EOF'
+          #include "PluginProcessor.h"
+          #include "PluginEditor.h"
+
+          OceanDriftProcessor::OceanDriftProcessor()
+              : AudioProcessor (BusesProperties()
+                                    .withInput  ("Input",  juce::AudioChannelSet::stereo(), true)
+                                    .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
+                apvts (*this, nullptr, "PARAMS", createParameterLayout())
+          {
+          }
+
+          juce::AudioProcessorValueTreeState::ParameterLayout OceanDriftProcessor::createParameterLayout()
+          {
+              using namespace juce;
+              AudioProcessorValueTreeState::ParameterLayout layout;
+
+              auto percent = [] (float v, int) { return String (juce::roundToInt (v * 100.0f)) + " %"; };
+
+              layout.add (std::make_unique<AudioParameterFloat> (
+                  ParameterID { "tide", 1 }, "Tide",
+                  NormalisableRange<float> (0.0f, 1.0f, 0.001f), 0.55f,
+                  AudioParameterFloatAttributes().withStringFromValueFunction (
+                      [] (float v, int) { return String (0.4f * std::pow (30.0f, v), 1) + " s"; })));
+
+              layout.add (std::make_unique<AudioParameterFloat> (
+                  ParameterID { "depth", 1 }, "Depth",
+                  NormalisableRange<float> (0.0f, 1.0f, 0.001f), 0.45f,
+                  AudioParameterFloatAttributes().withStringFromValueFunction (percent)));
+
+              layout.add (std::make_unique<AudioParameterFloat> (
+                  ParameterID { "waves", 1 }, "Waves",
+                  NormalisableRange<float> (0.0f, 1.0f, 0.001f), 0.45f,
+                  AudioParameterFloatAttributes().withStringFromValueFunction (percent)));
+
+              layout.add (std::make_unique<AudioParameterFloat> (
+                  ParameterID { "horizon", 1 }, "Horizon",
+                  NormalisableRange<float> (0.0f, 250.0f, 0.1f), 20.0f,
+                  AudioParameterFloatAttributes().withStringFromValueFunction (
+                      [] (float v, int) { return String (juce::roundToInt (v)) + " ms"; })));
+
+              layout.add (std::make_unique<AudioParameterFloat> (
+                  ParameterID { "spread", 1 }, "Spread",
+                  NormalisableRange<float> (0.0f, 1.0f, 0.001f), 0.7f,
+                  AudioParameterFloatAttributes().withStringFromValueFunction (percent)));
+
+              layout.add (std::make_unique<AudioParameterFloat> (
+                  ParameterID { "mix", 1 }, "Sea Mix",
+                  NormalisableRange<float> (0.0f, 1.0f, 0.001f), 0.35f,
+                  AudioParameterFloatAttributes().withStringFromValueFunction (percent)));
+
+              return layout;
+          }
+
+          void OceanDriftProcessor::prepareToPlay (double sampleRate, int)
+          {
+              verb.prepare (sampleRate);
+              outLevel = 0.0f;
+          }
+
+          bool OceanDriftProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
+          {
+              return layouts.getMainInputChannelSet()  == juce::AudioChannelSet::stereo()
+                  && layouts.getMainOutputChannelSet() == juce::AudioChannelSet::stereo();
+          }
+
+          void OceanDriftProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+          {
+              juce::ScopedNoDenormals noDenormals;
+
+              if (buffer.getNumChannels() < 2)
+                  return;
+
+              verb.setParams (*apvts.getRawParameterValue ("tide"),
+                              *apvts.getRawParameterValue ("depth"),
+                              *apvts.getRawParameterValue ("waves"),
+                              *apvts.getRawParameterValue ("horizon"),
+                              *apvts.getRawParameterValue ("spread"),
+                              *apvts.getRawParameterValue ("mix"));
+
+              verb.process (buffer.getWritePointer (0), buffer.getWritePointer (1), buffer.getNumSamples());
+
+              const float peak = juce::jmax (buffer.getMagnitude (0, 0, buffer.getNumSamples()),
+                                             buffer.getMagnitude (1, 0, buffer.getNumSamples()));
+              const float old = outLevel.load();
+              outLevel.store (peak > old ? peak : old * 0.92f);
+          }
+
+          juce::AudioProcessorEditor* OceanDriftProcessor::createEditor()
+          {
+              return new OceanDriftEditor (*this);
+          }
+
+          void OceanDriftProcessor::getStateInformation (juce::MemoryBlock& destData)
+          {
+              if (auto xml = apvts.copyState().createXml())
+                  copyXmlToBinary (*xml, destData);
+          }
+
+          void OceanDriftProcessor::setStateInformation (const void* data, int sizeInBytes)
+          {
+              if (auto xml = getXmlFromBinary (data, sizeInBytes))
+                  if (xml->hasTagName (apvts.state.getType()))
+                      apvts.replaceState (juce::ValueTree::fromXml (*xml));
+          }
+
+          juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
+          {
+              return new OceanDriftProcessor();
+          }
+          OD_EOF
+          cat > Source/PluginEditor.h << 'OD_EOF'
+          #pragma once
+          #include <juce_audio_processors/juce_audio_processors.h>
+          #include <juce_audio_utils/juce_audio_utils.h>
+          #include <array>
+          #include <memory>
+          #include <vector>
+          #include "PluginProcessor.h"
+
+          // Knobs drawn as brass ship's helm wheels
+          class HelmLookAndFeel : public juce::LookAndFeel_V4
+          {
+          public:
+              void drawRotarySlider (juce::Graphics& g, int x, int y, int width, int height,
+                                     float sliderPosProportional, float rotaryStartAngle,
+                                     float rotaryEndAngle, juce::Slider& slider) override;
+          };
+
+          class OceanDriftEditor : public juce::AudioProcessorEditor, private juce::Timer
+          {
+          public:
+              explicit OceanDriftEditor (OceanDriftProcessor&);
+              ~OceanDriftEditor() override;
+
+              void paint (juce::Graphics&) override;
+              void resized() override;
+
+          private:
+              void timerCallback() override;
+
+              void drawRays (juce::Graphics&, float w, float h) const;
+              void drawWave (juce::Graphics&, float w, float baseY, float amp, float wavelength,
+                             float speed, float phaseOffset, juce::Colour colour) const;
+              void drawJelly (juce::Graphics&, float cx, float cy, float size, float phase, juce::Colour colour) const;
+              void drawBubbles (juce::Graphics&) const;
+              void drawSeabed (juce::Graphics&, float w, float h) const;
+
+              OceanDriftProcessor& proc;
+              HelmLookAndFeel helm;
+
+              struct Knob
+              {
+                  juce::Slider slider;
+                  juce::Label label;
+                  std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> attachment;
+              };
+              std::array<Knob, 6> knobs;
+
+              struct Bubble { float x, y, r, speed, phase; };
+              std::vector<Bubble> bubbles;
+              juce::Random rnd;
+
+              float seaTime = 0.0f;
+              float level = 0.0f;
+
+              JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (OceanDriftEditor)
+          };
+          OD_EOF
+          cat > Source/PluginEditor.cpp << 'OD_EOF'
+          #include "PluginEditor.h"
+
+          namespace
+          {
+              constexpr int   kWidth    = 660;
+              constexpr int   kHeight   = 430;
+              constexpr float kSurfaceY = 86.0f;
+              constexpr float kTwoPi    = juce::MathConstants<float>::twoPi;
+              using Col = juce::Colour;
+
+              const Col brass      (0xffd9b25a);
+              const Col brassDark  (0xff7a5a1e);
+              const Col brassLight (0xfff3d98a);
+              const Col pearl      (0xffeafcff);
+          }
+
+          //==============================================================================
+          void HelmLookAndFeel::drawRotarySlider (juce::Graphics& g, int x, int y, int width, int height,
+                                                  float pos, float startAngle, float endAngle, juce::Slider&)
+          {
+              auto bounds = juce::Rectangle<float> ((float) x, (float) y, (float) width, (float) height).reduced (4.0f);
+              const float radius = juce::jmin (bounds.getWidth(), bounds.getHeight()) * 0.5f;
+              const auto  c = bounds.getCentre();
+              const float angle = startAngle + pos * (endAngle - startAngle);
+
+              auto dir = [] (float a) { return juce::Point<float> (std::sin (a), -std::cos (a)); };
+
+              // dark sea-glass disc behind the wheel
+              g.setColour (Col (0x55021a30));
+              g.fillEllipse (c.x - radius, c.y - radius, radius * 2.0f, radius * 2.0f);
+
+              // value ring (like a rising tide mark)
+              const float ringR = radius - 3.0f;
+              juce::Path track;
+              track.addCentredArc (c.x, c.y, ringR, ringR, 0.0f, startAngle, endAngle, true);
+              g.setColour (Col (0x4080e8ff));
+              g.strokePath (track, juce::PathStrokeType (3.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+              juce::Path val;
+              val.addCentredArc (c.x, c.y, ringR, ringR, 0.0f, startAngle, angle, true);
+              g.setColour (Col (0xff6cf0ff));
+              g.strokePath (val, juce::PathStrokeType (4.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+              // the wheel itself
+              const float hubR    = radius * 0.17f;
+              const float rimR    = radius * 0.58f;
+              const float handleR = radius * 0.80f;
+
+              for (int k = 0; k < 8; ++k)                                   // spokes
+              {
+                  const auto d = dir (angle + (float) k * kTwoPi / 8.0f);
+                  g.setColour (brassDark);
+                  g.drawLine (c.x + d.x * hubR, c.y + d.y * hubR, c.x + d.x * handleR, c.y + d.y * handleR, 5.0f);
+                  g.setColour (brass);
+                  g.drawLine (c.x + d.x * hubR, c.y + d.y * hubR, c.x + d.x * handleR, c.y + d.y * handleR, 2.6f);
+              }
+
+              g.setColour (brassDark);                                      // rim
+              g.drawEllipse (c.x - rimR, c.y - rimR, rimR * 2.0f, rimR * 2.0f, 7.0f);
+              g.setColour (brass);
+              g.drawEllipse (c.x - rimR, c.y - rimR, rimR * 2.0f, rimR * 2.0f, 4.2f);
+              g.setColour (brassLight.withAlpha (0.7f));
+              g.drawEllipse (c.x - rimR, c.y - rimR, rimR * 2.0f, rimR * 2.0f, 1.2f);
+
+              for (int k = 0; k < 8; ++k)                                   // handles (first one is the pointer)
+              {
+                  const auto d = dir (angle + (float) k * kTwoPi / 8.0f);
+                  const float hr = (k == 0) ? 6.0f : 4.5f;
+                  const float hx = c.x + d.x * handleR;
+                  const float hy = c.y + d.y * handleR;
+                  g.setColour (brassDark);
+                  g.fillEllipse (hx - hr - 1.2f, hy - hr - 1.2f, (hr + 1.2f) * 2.0f, (hr + 1.2f) * 2.0f);
+                  g.setColour (k == 0 ? pearl : brass);
+                  g.fillEllipse (hx - hr, hy - hr, hr * 2.0f, hr * 2.0f);
+              }
+
+              g.setColour (brassDark);                                      // hub
+              g.fillEllipse (c.x - hubR - 1.5f, c.y - hubR - 1.5f, (hubR + 1.5f) * 2.0f, (hubR + 1.5f) * 2.0f);
+              g.setGradientFill (juce::ColourGradient (brassLight, c.x - hubR, c.y - hubR, brass, c.x + hubR, c.y + hubR, false));
+              g.fillEllipse (c.x - hubR, c.y - hubR, hubR * 2.0f, hubR * 2.0f);
+              g.setColour (brassDark);
+              g.fillEllipse (c.x - 2.5f, c.y - 2.5f, 5.0f, 5.0f);
+          }
+
+          //==============================================================================
+          OceanDriftEditor::OceanDriftEditor (OceanDriftProcessor& p)
+              : AudioProcessorEditor (&p), proc (p)
+          {
+              struct Def { const char* id; const char* text; };
+              static const Def defs[6] = {
+                  { "tide",    "TIDE"    },
+                  { "depth",   "DEPTH"   },
+                  { "waves",   "WAVES"   },
+                  { "horizon", "HORIZON" },
+                  { "spread",  "SPREAD"  },
+                  { "mix",     "SEA MIX" }
+              };
+
+              for (size_t i = 0; i < knobs.size(); ++i)
+              {
+                  auto& k = knobs[i];
+
+                  k.slider.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
+                  k.slider.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 90, 22);
+                  k.slider.setRotaryParameters (juce::MathConstants<float>::pi * 1.25f,
+                                                juce::MathConstants<float>::pi * 2.75f, true);
+                  k.slider.setLookAndFeel (&helm);
+                  k.slider.setColour (juce::Slider::textBoxTextColourId, juce::Colours::white);
+                  k.slider.setColour (juce::Slider::textBoxOutlineColourId, juce::Colours::transparentBlack);
+                  k.slider.setColour (juce::Slider::textBoxBackgroundColourId, Col (0x55021a30));
+                  addAndMakeVisible (k.slider);
+
+                  k.label.setText (defs[i].text, juce::dontSendNotification);
+                  k.label.setJustificationType (juce::Justification::centred);
+                  k.label.setFont (juce::Font (juce::FontOptions (15.0f, juce::Font::bold)));
+                  k.label.setColour (juce::Label::textColourId, Col (0xffe8fbff));
+                  addAndMakeVisible (k.label);
+
+                  k.attachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (
+                      proc.apvts, defs[i].id, k.slider);
+
+                  if (auto* param = proc.apvts.getParameter (defs[i].id))
+                      k.slider.setDoubleClickReturnValue (true, param->convertFrom0to1 (param->getDefaultValue()));
+              }
+
+              for (int i = 0; i < 34; ++i)
+              {
+                  Bubble b;
+                  b.x = rnd.nextFloat() * (float) kWidth;
+                  b.y = kSurfaceY + rnd.nextFloat() * ((float) kHeight - kSurfaceY);
+                  b.r = 2.0f + rnd.nextFloat() * 5.5f;
+                  b.speed = 0.3f + rnd.nextFloat() * 0.8f;
+                  b.phase = rnd.nextFloat() * kTwoPi;
+                  bubbles.push_back (b);
+              }
+
+              setOpaque (true);
+              setSize (kWidth, kHeight);
+              startTimerHz (30);
+          }
+
+          OceanDriftEditor::~OceanDriftEditor()
+          {
+              stopTimer();
+              for (auto& k : knobs)
+                  k.slider.setLookAndFeel (nullptr);
+          }
+
+          //==============================================================================
+          void OceanDriftEditor::timerCallback()
+          {
+              seaTime += 1.0f / 30.0f;
+              level += 0.25f * (juce::jmin (1.0f, proc.outLevel.load() * 3.0f) - level);
+
+              const float h = (float) getHeight();
+              for (auto& b : bubbles)
+              {
+                  b.y -= b.speed * (1.0f + level * 5.0f);
+                  b.x += std::sin (b.phase + seaTime * 2.0f) * 0.35f;
+                  if (b.y < kSurfaceY - 4.0f)
+                  {
+                      b.y = h + b.r + rnd.nextFloat() * 40.0f;
+                      b.x = rnd.nextFloat() * (float) getWidth();
+                  }
+              }
+              repaint();
+          }
+
+          void OceanDriftEditor::drawRays (juce::Graphics& g, float w, float h) const
+          {
+              for (int i = 0; i < 6; ++i)
+              {
+                  const float x0 = w * (0.06f + 0.17f * (float) i) + std::sin (seaTime * 0.25f + (float) i) * 20.0f;
+                  const float halfTop = 14.0f + 6.0f * (float) (i % 3);
+
+                  juce::Path ray;
+                  ray.startNewSubPath (x0 - halfTop, 0.0f);
+                  ray.lineTo (x0 + halfTop, 0.0f);
+                  ray.lineTo (x0 + halfTop + 70.0f - 160.0f, h * 0.8f);
+                  ray.lineTo (x0 - halfTop - 70.0f - 160.0f, h * 0.8f);
+                  ray.closeSubPath();
+
+                  g.setGradientFill (juce::ColourGradient (juce::Colours::white.withAlpha (0.16f), x0, 0.0f,
+                                                           juce::Colours::white.withAlpha (0.0f), x0 - 160.0f, h * 0.8f, false));
+                  g.fillPath (ray);
+              }
+          }
+
+          void OceanDriftEditor::drawWave (juce::Graphics& g, float w, float baseY, float amp, float wavelength,
+                                           float speed, float phaseOffset, Col colour) const
+          {
+              juce::Path crest;
+              bool started = false;
+              for (float x = 0.0f; x <= w + 6.0f; x += 6.0f)
+              {
+                  const float y = baseY
+                                + amp * std::sin ((x / wavelength) * kTwoPi + seaTime * speed + phaseOffset)
+                                + amp * 0.4f * std::sin ((x / (wavelength * 0.47f)) * kTwoPi - seaTime * speed * 1.3f);
+                  if (! started) { crest.startNewSubPath (x, y); started = true; }
+                  else           crest.lineTo (x, y);
+              }
+
+              juce::Path body (crest);
+              body.lineTo (w + 6.0f, baseY + 120.0f);
+              body.lineTo (0.0f, baseY + 120.0f);
+              body.closeSubPath();
+
+              g.setGradientFill (juce::ColourGradient (colour, 0.0f, baseY - amp, colour.withAlpha (0.0f), 0.0f, baseY + 110.0f, false));
+              g.fillPath (body);
+
+              g.setColour (juce::Colours::white.withAlpha (0.45f));
+              g.strokePath (crest, juce::PathStrokeType (1.6f));
+          }
+
+          void OceanDriftEditor::drawJelly (juce::Graphics& g, float cx, float cy, float size, float phase, Col colour) const
+          {
+              const float pulse = 1.0f + 0.10f * std::sin (seaTime * 2.0f + phase);
+
+              g.setGradientFill (juce::ColourGradient (colour.withAlpha (0.35f), cx, cy, colour.withAlpha (0.0f), cx + size * 2.2f, cy, true));
+              g.fillEllipse (cx - size * 2.2f, cy - size * 2.2f, size * 4.4f, size * 4.4f);
+
+              const float bw = size * 2.0f * pulse;
+              const float bh = size * 1.5f / pulse;
+              g.setColour (colour.withAlpha (0.35f));
+              g.fillEllipse (cx - bw * 0.5f, cy - bh * 0.5f, bw, bh);
+              g.setColour (colour.brighter (0.4f).withAlpha (0.55f));
+              g.drawEllipse (cx - bw * 0.5f, cy - bh * 0.5f, bw, bh, 1.4f);
+
+              g.setColour (colour.withAlpha (0.5f));
+              for (int t = 0; t < 5; ++t)
+              {
+                  const float tx = cx + ((float) t - 2.0f) * size * 0.38f;
+                  juce::Path tent;
+                  tent.startNewSubPath (tx, cy + bh * 0.35f);
+                  for (float u = 0.1f; u <= 1.0f; u += 0.1f)
+                      tent.lineTo (tx + std::sin (seaTime * 1.6f + phase + (float) t + u * 4.0f) * size * 0.25f * u,
+                                   cy + bh * 0.35f + u * size * 2.4f);
+                  g.strokePath (tent, juce::PathStrokeType (1.6f));
+              }
+          }
+
+          void OceanDriftEditor::drawBubbles (juce::Graphics& g) const
+          {
+              for (const auto& b : bubbles)
+              {
+                  g.setColour (juce::Colours::white.withAlpha (0.07f));
+                  g.fillEllipse (b.x - b.r, b.y - b.r, b.r * 2.0f, b.r * 2.0f);
+                  g.setColour (juce::Colours::white.withAlpha (0.42f));
+                  g.drawEllipse (b.x - b.r, b.y - b.r, b.r * 2.0f, b.r * 2.0f, 1.1f);
+                  g.setColour (juce::Colours::white.withAlpha (0.65f));
+                  g.fillEllipse (b.x - b.r * 0.55f, b.y - b.r * 0.6f, b.r * 0.5f, b.r * 0.5f);
+              }
+          }
+
+          void OceanDriftEditor::drawSeabed (juce::Graphics& g, float w, float h) const
+          {
+              auto sandY = [h] (float x) { return h - 36.0f + 8.0f * std::sin (x * 0.02f) + 5.0f * std::sin (x * 0.055f + 2.0f); };
+
+              // swaying seaweed behind the sand
+              for (int k = 0; k < 15; ++k)
+              {
+                  const float bx = ((float) k + 0.5f) * w / 15.0f + (float) ((k * 29) % 17) - 8.0f;
+                  const float height = 42.0f + (float) ((k * 37) % 46);
+                  juce::Path stalk;
+                  stalk.startNewSubPath (bx, sandY (bx) + 4.0f);
+                  for (float t = 0.08f; t <= 1.0f; t += 0.08f)
+                      stalk.lineTo (bx + std::sin (seaTime * 1.3f + (float) k + t * 3.2f) * 13.0f * t,
+                                    sandY (bx) - height * t);
+                  g.setColour ((k % 2 == 0 ? Col (0xff1f9d7f) : Col (0xff2bb894)).withAlpha (0.85f));
+                  g.strokePath (stalk, juce::PathStrokeType (3.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+              }
+
+              juce::Path sand;
+              sand.startNewSubPath (0.0f, h);
+              for (float x = 0.0f; x <= w + 10.0f; x += 10.0f)
+                  sand.lineTo (x, sandY (x));
+              sand.lineTo (w + 10.0f, h);
+              sand.closeSubPath();
+              g.setGradientFill (juce::ColourGradient (Col (0xff2a4a63), 0.0f, h - 44.0f, Col (0xff050d18), 0.0f, h, false));
+              g.fillPath (sand);
+
+              // a few shells and stones on the sand
+              g.setColour (Col (0xff10222f));
+              g.fillEllipse (w * 0.18f, h - 20.0f, 26.0f, 12.0f);
+              g.fillEllipse (w * 0.63f, h - 17.0f, 34.0f, 14.0f);
+              g.setColour (Col (0xffe9c6a8).withAlpha (0.8f));
+              g.fillEllipse (w * 0.41f, h - 17.0f, 14.0f, 10.0f);
+              g.setColour (Col (0xff8b5f4a).withAlpha (0.8f));
+              g.drawLine (w * 0.41f + 3.0f, h - 16.0f, w * 0.41f + 3.0f, h - 8.0f, 1.0f);
+              g.drawLine (w * 0.41f + 7.0f, h - 17.0f, w * 0.41f + 7.0f, h - 7.0f, 1.0f);
+              g.drawLine (w * 0.41f + 11.0f, h - 16.0f, w * 0.41f + 11.0f, h - 8.0f, 1.0f);
+          }
+
+          void OceanDriftEditor::paint (juce::Graphics& g)
+          {
+              const float w = (float) getWidth();
+              const float h = (float) getHeight();
+
+              // water, from sunlit shallows to the abyss
+              juce::ColourGradient water (Col (0xff8fe6f2), 0.0f, 0.0f, Col (0xff02091c), 0.0f, h, false);
+              water.addColour (0.16, Col (0xff33b6d4));
+              water.addColour (0.48, Col (0xff0b5a8c));
+              water.addColour (0.80, Col (0xff062a52));
+              g.setGradientFill (water);
+              g.fillAll();
+
+              drawRays (g, w, h);
+
+              drawJelly (g, w * 0.10f + std::sin (seaTime * 0.30f) * 18.0f, 268.0f + std::sin (seaTime * 0.45f) * 14.0f,
+                         17.0f, 0.0f, Col (0xff9fdcff));
+              drawJelly (g, w * 0.90f + std::sin (seaTime * 0.26f + 1.0f) * 16.0f, 232.0f + std::sin (seaTime * 0.40f + 2.0f) * 16.0f,
+                         13.0f, 2.0f, Col (0xffc6b0ff));
+
+              drawBubbles (g);
+
+              const float amp = 4.0f + level * 13.0f;
+              drawWave (g, w, kSurfaceY - 32.0f, amp,        260.0f, 1.1f, 0.0f, Col (0xffffffff).withAlpha (0.30f));
+              drawWave (g, w, kSurfaceY - 20.0f, amp * 1.1f, 190.0f, 1.5f, 1.7f, Col (0xffb5f5ff).withAlpha (0.36f));
+              drawWave (g, w, kSurfaceY - 8.0f,  amp * 1.2f, 140.0f, 1.9f, 3.1f, Col (0xff48cbe8).withAlpha (0.42f));
+
+              drawSeabed (g, w, h);
+
+              g.setColour (Col (0xff052a46));
+              g.setFont (juce::Font (juce::FontOptions (34.0f, juce::Font::bold)));
+              g.drawText ("OCEAN DRIFT", 26, 8, 420, 40, juce::Justification::centredLeft);
+              g.setColour (Col (0xff0b4a73));
+              g.setFont (juce::Font (juce::FontOptions (14.0f, juce::Font::italic)));
+              g.drawText ("deep water reverb", 29, 44, 300, 18, juce::Justification::centredLeft);
+          }
+
+          void OceanDriftEditor::resized()
+          {
+              const int margin = 26;
+              const int colW = (getWidth() - 2 * margin) / 6;
+
+              for (size_t i = 0; i < knobs.size(); ++i)
+              {
+                  const int x = margin + (int) i * colW;
+                  knobs[i].label.setBounds (x, 124, colW, 22);
+                  knobs[i].slider.setBounds (x + 2, 146, colW - 4, 196);
+              }
+          }
+          OD_EOF
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --config Release
+      - name: Upload plugin
+        uses: actions/upload-artifact@v4
+        with:
+          name: OceanDrift-VST3-Windows
+          path: build/OceanDrift_artefacts/Release/VST3/
