@@ -1,0 +1,1196 @@
+name: Build Candy Tune VST3
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Create project files
+        shell: bash
+        run: |
+          mkdir -p Source
+          cat > CMakeLists.txt << 'CT_EOF'
+          cmake_minimum_required(VERSION 3.22)
+          project(CandyTune VERSION 1.0.0)
+
+          include(FetchContent)
+          FetchContent_Declare(JUCE
+              GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
+              GIT_TAG 8.0.4
+              GIT_SHALLOW TRUE)
+          FetchContent_MakeAvailable(JUCE)
+
+          juce_add_plugin(CandyTune
+              COMPANY_NAME "MyStudio"
+              PLUGIN_MANUFACTURER_CODE Mstd
+              PLUGIN_CODE Cndy
+              FORMATS VST3
+              PRODUCT_NAME "Candy Tune"
+              IS_SYNTH FALSE
+              NEEDS_MIDI_INPUT FALSE
+              NEEDS_MIDI_OUTPUT FALSE
+              IS_MIDI_EFFECT FALSE
+              COPY_PLUGIN_AFTER_BUILD FALSE)
+
+          target_sources(CandyTune PRIVATE
+              Source/AutoTuneDSP.h
+              Source/PluginProcessor.cpp
+              Source/PluginProcessor.h
+              Source/PluginEditor.cpp
+              Source/PluginEditor.h)
+
+          target_compile_definitions(CandyTune PUBLIC
+              JUCE_WEB_BROWSER=0
+              JUCE_USE_CURL=0
+              JUCE_VST3_CAN_REPLACE_VST2=0)
+
+          target_link_libraries(CandyTune
+              PRIVATE juce::juce_audio_utils
+              PUBLIC juce::juce_recommended_config_flags
+                     juce::juce_recommended_lto_flags
+                     juce::juce_recommended_warning_flags)
+          CT_EOF
+          cat > Source/AutoTuneDSP.h << 'CT_EOF'
+          #pragma once
+          #include <vector>
+          #include <cmath>
+          #include <algorithm>
+          #include <cstdint>
+
+          // Auto-key pitch corrector.
+          //  - YIN pitch detection on a decimated mono copy of the input
+          //  - key finder (Krumhansl-Schmuckler on a decaying pitch-class histogram)
+          //  - TD-PSOLA style pitch shifter (keeps the vocal formants, so no chipmunk sound)
+          class AutoTuneDSP
+          {
+          public:
+              static constexpr int kWin = 512, kHop = 128, kMaxTau = 420, kEst = 128, kMarks = 192, kDecSize = 4096;
+
+              void prepare (double sampleRate)
+              {
+                  sr = sampleRate;
+                  decim = std::max (1, (int) (sr / 16000.0));
+                  es = sr / decim;
+                  lat = (int) (0.042 * sr);
+
+                  int sz = 1;
+                  while (sz < (int) (0.15 * sr) + 64) sz <<= 1;
+                  ringSize = sz;
+                  ringMask = sz - 1;
+                  for (int c = 0; c < 2; ++c)
+                  {
+                      in[c].assign ((size_t) sz, 0.0f);
+                      ola[c].assign ((size_t) sz, 0.0f);
+                  }
+                  dec.assign ((size_t) kDecSize, 0.0f);
+                  win.assign ((size_t) (kWin + kMaxTau + 8), 0.0f);
+                  diff.assign ((size_t) (kMaxTau + 8), 0.0f);
+                  cmnd.assign ((size_t) (kMaxTau + 8), 0.0f);
+                  smoothCoef = 1.0f - std::exp (-1.0f / (0.02f * (float) sr));
+                  reset();
+              }
+
+              void reset()
+              {
+                  for (int c = 0; c < 2; ++c)
+                  {
+                      std::fill (in[c].begin(), in[c].end(), 0.0f);
+                      std::fill (ola[c].begin(), ola[c].end(), 0.0f);
+                  }
+                  std::fill (dec.begin(), dec.end(), 0.0f);
+                  now = 0;
+                  decPos = 0; decCount = 0; hopCount = 0; decAccum = 0.0f;
+                  estHead = estCount = 0;
+                  markHead = markCount = 0;
+                  curPeriod = (float) (0.010 * sr);
+                  nextMark = 0.0;
+                  nextOut = (double) lat;
+                  shiftGrain = 0.0f;
+                  m3n = 0; unvoicedHops = 0; prevNote = -1;
+                  for (double& h : hist) h = 0.0;
+                  histMass = 0.0;
+                  detRoot = -1; detMinor = false; keyCounter = 0;
+                  pubInMidi = -1.0f; pubTargetMidi = -1.0f;
+                  mixS = mixT; outS = outT;
+                  lastTauMax = 300;
+                  mask = 0xFFF;
+              }
+
+              // amount 0..1, retuneMs 1..400, shiftSemis -12..12, mix 0..1, outDb, mode: 0 auto 1 major 2 minor 3 chromatic, root 0..11
+              void setParams (float amount01, float retuneMsIn, float shiftSemis, float mix01, float outDb, int modeIn, int rootIn)
+              {
+                  amount = amount01;
+                  retuneMs = retuneMsIn;
+                  manualShift = shiftSemis;
+                  mixT = mix01;
+                  outT = std::exp (0.1151293f * outDb);
+                  mode = modeIn;
+                  root = ((rootIn % 12) + 12) % 12;
+              }
+
+              void process (float* L, float* R, int n)
+              {
+                  float* data[2] = { L, R };
+                  const double hb = 0.0165 * sr;
+
+                  for (int s = 0; s < n; ++s)
+                  {
+                      mixS += smoothCoef * (mixT - mixS);
+                      outS += smoothCoef * (outT - outS);
+
+                      const size_t wi = (size_t) (now & ringMask);
+                      in[0][wi] = data[0][s];
+                      in[1][wi] = data[1][s];
+
+                      // decimated mono copy for pitch analysis
+                      decAccum += 0.5f * (data[0][s] + data[1][s]);
+                      if (++decCount >= decim)
+                      {
+                          dec[(size_t) decPos] = decAccum / (float) decim;
+                          decPos = (decPos + 1) & (kDecSize - 1);
+                          decAccum = 0.0f;
+                          decCount = 0;
+                          if (++hopCount >= kHop)
+                          {
+                              hopCount = 0;
+                              onHop();
+                          }
+                      }
+
+                      // input marks, spaced by the current pitch period
+                      while (nextMark <= (double) now)
+                      {
+                          marks[markHead] = { nextMark, curPeriod };
+                          markHead = (markHead + 1) % kMarks;
+                          markCount = std::min (markCount + 1, kMarks);
+                          nextMark += (double) curPeriod;
+                      }
+
+                      // output grains
+                      while (nextOut <= (double) now + hb)
+                          synthGrain();
+
+                      float wet[2], dry[2];
+                      for (int c = 0; c < 2; ++c)
+                      {
+                          wet[c] = ola[c][wi];
+                          ola[c][wi] = 0.0f;
+                          dry[c] = (now >= lat) ? in[c][(size_t) ((now - lat) & ringMask)] : 0.0f;
+                          wet[c] = std::max (-4.0f, std::min (4.0f, wet[c]));
+                          data[c][s] = (dry[c] * (1.0f - mixS) + wet[c] * mixS) * outS;
+                      }
+                      ++now;
+                  }
+              }
+
+              int getLatency() const { return lat; }
+              int getDetectedRoot() const { return detRoot; }
+              bool isDetectedMinor() const { return detMinor; }
+              float getInputMidi() const { return pubInMidi; }
+              float getTargetMidi() const { return pubTargetMidi; }
+              int getScaleMask() const { return mask; }
+
+          private:
+              struct Est  { double time; float shift; float period; bool voiced; };
+              struct Mark { double pos; float period; };
+
+              // ---------------------------------------------------------------- pitch detection
+              float yin (float& levelDb)
+              {
+                  const double minHz = 80.0, maxHz = 1000.0;
+                  const int tauMax = std::min ((int) (es / minHz), (int) kMaxTau);
+                  const int tauMin = std::max (2, (int) (es / maxHz));
+                  const int N = kWin + tauMax;
+                  lastTauMax = tauMax;
+
+                  for (int i = 0; i < N; ++i)
+                      win[(size_t) i] = dec[(size_t) ((decPos - N + i) & (kDecSize - 1))];
+
+                  float sumSq = 0.0f;
+                  for (int i = tauMax; i < N; ++i) sumSq += win[(size_t) i] * win[(size_t) i];
+                  levelDb = 20.0f * std::log10 (std::max (1.0e-5f, std::sqrt (sumSq / (float) kWin)));
+                  if (levelDb < -50.0f) return 0.0f;
+
+                  for (int tau = 1; tau <= tauMax; ++tau)
+                  {
+                      float d = 0.0f;
+                      for (int j = 0; j < kWin; ++j)
+                      {
+                          const float delta = win[(size_t) j] - win[(size_t) (j + tau)];
+                          d += delta * delta;
+                      }
+                      diff[(size_t) tau] = d;
+                  }
+
+                  cmnd[0] = 1.0f;
+                  float running = 0.0f;
+                  for (int tau = 1; tau <= tauMax; ++tau)
+                  {
+                      running += diff[(size_t) tau];
+                      cmnd[(size_t) tau] = running > 0.0f ? diff[(size_t) tau] * (float) tau / running : 1.0f;
+                  }
+
+                  int best = -1;
+                  for (int tau = tauMin; tau < tauMax; ++tau)
+                  {
+                      if (cmnd[(size_t) tau] < 0.13f)
+                      {
+                          while (tau + 1 < tauMax && cmnd[(size_t) (tau + 1)] < cmnd[(size_t) tau]) ++tau;
+                          best = tau;
+                          break;
+                      }
+                  }
+                  if (best < 0) return 0.0f;
+
+                  float tauF = (float) best;
+                  if (best > 1 && best < tauMax)
+                  {
+                      const float s0 = cmnd[(size_t) (best - 1)], s1 = cmnd[(size_t) best], s2 = cmnd[(size_t) (best + 1)];
+                      const float den = s0 - 2.0f * s1 + s2;
+                      if (std::abs (den) > 1.0e-9f) tauF += 0.5f * (s0 - s2) / den;
+                  }
+                  return (float) (es / (double) tauF);
+              }
+
+              // ---------------------------------------------------------------- scale + key
+              void buildMask()
+              {
+                  static const int major[7] = { 0, 2, 4, 5, 7, 9, 11 };
+                  static const int minor[7] = { 0, 2, 3, 5, 7, 8, 10 };
+                  int r = -1; bool isMinor = false;
+                  if (mode == 0)      { r = detRoot; isMinor = detMinor; }
+                  else if (mode == 1) { r = root; }
+                  else if (mode == 2) { r = root; isMinor = true; }
+
+                  if (r < 0) { mask = 0xFFF; return; }
+                  mask = 0;
+                  for (int i = 0; i < 7; ++i)
+                      mask |= 1 << ((r + (isMinor ? minor[i] : major[i])) % 12);
+              }
+
+              bool allowed (int note) const { return (mask >> (((note % 12) + 12) % 12)) & 1; }
+
+              float snap (float m)
+              {
+                  const int base = (int) std::floor (m);
+                  float bestD = 1.0e9f; int best = base;
+                  for (int cand = base - 6; cand <= base + 7; ++cand)
+                      if (allowed (cand))
+                      {
+                          const float d = std::abs ((float) cand - m);
+                          if (d < bestD) { bestD = d; best = cand; }
+                      }
+                  if (prevNote >= 0 && allowed (prevNote) && std::abs ((float) prevNote - m) <= bestD + 0.15f)
+                      best = prevNote;
+                  prevNote = best;
+                  return (float) best;
+              }
+
+              void addToHistogram (float m)
+              {
+                  for (double& h : hist) h *= 0.9995;
+                  const int lower = (int) std::floor (m);
+                  const float frac = m - (float) lower;
+                  hist[((lower % 12) + 12) % 12] += 1.0f - frac;
+                  hist[(((lower + 1) % 12) + 12) % 12] += frac;
+                  histMass = 0.0;
+                  for (double h : hist) histMass += h;
+              }
+
+              double keyCorrelation (int r, bool isMinor) const
+              {
+                  static const double maj[12] = { 6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88 };
+                  static const double mnr[12] = { 6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17 };
+                  const double* prof = isMinor ? mnr : maj;
+                  double mh = 0, mp = 0;
+                  for (int i = 0; i < 12; ++i) { mh += hist[i]; mp += prof[i]; }
+                  mh /= 12; mp /= 12;
+                  double num = 0, dh = 0, dp = 0;
+                  for (int i = 0; i < 12; ++i)
+                  {
+                      const double a = hist[(r + i) % 12] - mh, b = prof[i] - mp;
+                      num += a * b; dh += a * a; dp += b * b;
+                  }
+                  return (dh > 0 && dp > 0) ? num / std::sqrt (dh * dp) : 0.0;
+              }
+
+              void updateKey()
+              {
+                  if (histMass < 40.0) return;
+                  double bestC = -2.0; int bestR = 0; bool bestMinor = false;
+                  for (int r = 0; r < 12; ++r)
+                      for (int m = 0; m < 2; ++m)
+                      {
+                          const double c = keyCorrelation (r, m == 1);
+                          if (c > bestC) { bestC = c; bestR = r; bestMinor = (m == 1); }
+                      }
+                  if (detRoot < 0) { detRoot = bestR; detMinor = bestMinor; return; }
+                  if (bestR != detRoot || bestMinor != detMinor)
+                      if (bestC > keyCorrelation (detRoot, detMinor) + 0.03)
+                      { detRoot = bestR; detMinor = bestMinor; }
+              }
+
+              // ---------------------------------------------------------------- analysis hop
+              void onHop()
+              {
+                  float levelDb = -100.0f;
+                  const float f0 = yin (levelDb);
+                  Est e;
+                  e.time = (double) now - 0.5 * (kWin + lastTauMax) * decim;
+                  e.shift = 0.0f;
+                  e.voiced = false;
+                  e.period = (float) (0.010 * sr);
+
+                  buildMask();
+
+                  if (f0 > 0.0f)
+                  {
+                      const float m = 69.0f + 12.0f * std::log2 (f0 / 440.0f);
+                      m3[m3n % 3] = m; ++m3n;
+                      float mm = m;
+                      if (m3n >= 3)
+                      {
+                          const float a = m3[0], b = m3[1], c = m3[2];
+                          mm = std::max (std::min (a, b), std::min (std::max (a, b), c));
+                      }
+                      if (levelDb > -45.0f) addToHistogram (mm);
+                      const float snapped = snap (mm);
+                      e.shift = amount * (snapped - mm);
+                      e.voiced = true;
+                      e.period = (float) (sr / (double) f0);
+                      curPeriod = e.period;
+                      pubInMidi = mm;
+                      pubTargetMidi = snapped;
+                      unvoicedHops = 0;
+                  }
+                  else
+                  {
+                      curPeriod = (float) (0.010 * sr);
+                      pubInMidi = -1.0f;
+                      pubTargetMidi = -1.0f;
+                      if (++unvoicedHops > 6) { m3n = 0; prevNote = -1; }
+                  }
+
+                  ests[estHead] = e;
+                  estHead = (estHead + 1) % kEst;
+                  estCount = std::min (estCount + 1, kEst);
+
+                  if (++keyCounter >= 16) { keyCounter = 0; updateKey(); }
+              }
+
+              // ---------------------------------------------------------------- PSOLA synthesis
+              float sampleIn (int c, double pos) const
+              {
+                  const int64_t i0 = (int64_t) std::floor (pos);
+                  if (i0 < 0 || i0 + 1 > now || i0 < now - (int64_t) ringSize + 16) return 0.0f;
+                  const float f = (float) (pos - (double) i0);
+                  return in[c][(size_t) (i0 & ringMask)] * (1.0f - f) + in[c][(size_t) ((i0 + 1) & ringMask)] * f;
+              }
+
+              void synthGrain()
+              {
+                  const double s = nextOut - (double) lat;
+
+                  // nearest input mark
+                  const Mark* mk = nullptr;
+                  double bestD = 1.0e18;
+                  for (int k = 0; k < markCount; ++k)
+                  {
+                      const Mark& m = marks[(markHead - 1 - k + 2 * kMarks) % kMarks];
+                      const double d = std::abs (m.pos - s);
+                      if (d < bestD) { bestD = d; mk = &m; }
+                      else if (m.pos < s) break;
+                  }
+                  if (mk == nullptr) { nextOut += 0.010 * sr; return; }
+
+                  // pitch decision valid for that moment of the source
+                  float target = 0.0f;
+                  double bestT = 1.0e18;
+                  for (int k = 0; k < estCount; ++k)
+                  {
+                      const Est& e = ests[(estHead - 1 - k + 2 * kEst) % kEst];
+                      const double d = std::abs (e.time - s);
+                      if (d < bestT) { bestT = d; target = e.voiced ? e.shift : 0.0f; }
+                  }
+
+                  const float pm = mk->period;
+                  const float coef = retuneMs <= 1.5f ? 1.0f : 1.0f - std::exp (-pm / (retuneMs * 0.001f * (float) sr));
+                  shiftGrain += coef * (target - shiftGrain);
+
+                  const float total = std::max (-14.0f, std::min (14.0f, shiftGrain + manualShift));
+                  const float r = std::exp2 (total / 12.0f);
+                  const float pout = pm / r;
+                  const float H = std::max (pm, std::min (std::max (pm, pout), 1.3f * pm));
+                  const float gain = pout / H;
+
+                  const int64_t oc = (int64_t) std::floor (nextOut);
+                  const float of = (float) (nextOut - (double) oc);
+                  const int iH = (int) std::ceil (H) + 1;
+
+                  for (int i = -iH; i <= iH; ++i)
+                  {
+                      const float x = (float) i - of;
+                      if (std::abs (x) >= H) continue;
+                      const int64_t idx = oc + i;
+                      if (idx < now) continue;
+                      const float w = 0.5f * (1.0f + std::cos (3.14159265f * x / H)) * gain;
+                      const double src = mk->pos + (double) x;
+                      for (int c = 0; c < 2; ++c)
+                          ola[c][(size_t) (idx & ringMask)] += sampleIn (c, src) * w;
+                  }
+                  nextOut += (double) pout;
+              }
+
+              // state
+              double sr = 44100.0, es = 22050.0;
+              int decim = 2, lat = 1852, ringSize = 8192, ringMask = 8191;
+              std::vector<float> in[2], ola[2], dec, win, diff, cmnd;
+              int64_t now = 0;
+              int decPos = 0, decCount = 0, hopCount = 0, lastTauMax = 300;
+              float decAccum = 0.0f;
+
+              Est ests[kEst]; int estHead = 0, estCount = 0;
+              Mark marks[kMarks]; int markHead = 0, markCount = 0;
+              float curPeriod = 441.0f;
+              double nextMark = 0.0, nextOut = 0.0;
+              float shiftGrain = 0.0f;
+
+              float m3[3] { 0, 0, 0 }; int m3n = 0, unvoicedHops = 0, prevNote = -1;
+              double hist[12] {}; double histMass = 0.0;
+              int detRoot = -1, keyCounter = 0, mask = 0xFFF;
+              bool detMinor = false;
+              float pubInMidi = -1.0f, pubTargetMidi = -1.0f;
+
+              float amount = 1.0f, retuneMs = 2.0f, manualShift = 0.0f;
+              float mixT = 1.0f, outT = 1.0f, mixS = 1.0f, outS = 1.0f, smoothCoef = 0.001f;
+              int mode = 0, root = 0;
+          };
+          CT_EOF
+          cat > Source/PluginProcessor.h << 'CT_EOF'
+          #pragma once
+          #include <juce_audio_processors/juce_audio_processors.h>
+          #include <juce_audio_utils/juce_audio_utils.h>
+          #include "AutoTuneDSP.h"
+
+          class CandyTuneProcessor : public juce::AudioProcessor
+          {
+          public:
+              CandyTuneProcessor();
+              ~CandyTuneProcessor() override = default;
+
+              void prepareToPlay (double sampleRate, int samplesPerBlock) override;
+              void releaseResources() override {}
+              bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
+              void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+
+              juce::AudioProcessorEditor* createEditor() override;
+              bool hasEditor() const override { return true; }
+
+              const juce::String getName() const override { return "Candy Tune"; }
+              bool acceptsMidi() const override { return false; }
+              bool producesMidi() const override { return false; }
+              bool isMidiEffect() const override { return false; }
+              double getTailLengthSeconds() const override { return 0.1; }
+
+              int getNumPrograms() override { return 1; }
+              int getCurrentProgram() override { return 0; }
+              void setCurrentProgram (int) override {}
+              const juce::String getProgramName (int) override { return {}; }
+              void changeProgramName (int, const juce::String&) override {}
+
+              void getStateInformation (juce::MemoryBlock& destData) override;
+              void setStateInformation (const void* data, int sizeInBytes) override;
+
+              juce::AudioProcessorValueTreeState apvts;
+
+              // shown by the editor
+              std::atomic<int>   detRoot   { -1 };
+              std::atomic<bool>  detMinor  { false };
+              std::atomic<float> inMidi    { -1.0f };
+              std::atomic<float> targetMidi { -1.0f };
+              std::atomic<int>   scaleMask { 0xFFF };
+
+          private:
+              static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
+
+              AutoTuneDSP dsp;
+
+              JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (CandyTuneProcessor)
+          };
+          CT_EOF
+          cat > Source/PluginProcessor.cpp << 'CT_EOF'
+          #include "PluginProcessor.h"
+          #include "PluginEditor.h"
+
+          CandyTuneProcessor::CandyTuneProcessor()
+              : AudioProcessor (BusesProperties()
+                                    .withInput  ("Input",  juce::AudioChannelSet::stereo(), true)
+                                    .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
+                apvts (*this, nullptr, "PARAMS", createParameterLayout())
+          {
+          }
+
+          juce::AudioProcessorValueTreeState::ParameterLayout CandyTuneProcessor::createParameterLayout()
+          {
+              using namespace juce;
+              AudioProcessorValueTreeState::ParameterLayout layout;
+
+              auto percent = [] (float v, int) { return String (juce::roundToInt (v * 100.0f)) + " %"; };
+
+              layout.add (std::make_unique<AudioParameterFloat> (
+                  ParameterID { "amount", 1 }, "Amount",
+                  NormalisableRange<float> (0.0f, 1.0f, 0.001f), 1.0f,
+                  AudioParameterFloatAttributes().withStringFromValueFunction (percent)));
+
+              layout.add (std::make_unique<AudioParameterFloat> (
+                  ParameterID { "speed", 1 }, "Speed",
+                  NormalisableRange<float> (0.0f, 1.0f, 0.001f), 0.9f,
+                  AudioParameterFloatAttributes().withStringFromValueFunction (
+                      [] (float v, int) { return String (juce::roundToInt (400.0f * std::pow (0.0025f, v))) + " ms"; })));
+
+              layout.add (std::make_unique<AudioParameterInt> (
+                  ParameterID { "shift", 1 }, "Shift", -12, 12, 0,
+                  AudioParameterIntAttributes().withStringFromValueFunction (
+                      [] (int v, int) { return String (v > 0 ? "+" : "") + String (v) + " st"; })));
+
+              layout.add (std::make_unique<AudioParameterFloat> (
+                  ParameterID { "mix", 1 }, "Mix",
+                  NormalisableRange<float> (0.0f, 1.0f, 0.001f), 1.0f,
+                  AudioParameterFloatAttributes().withStringFromValueFunction (percent)));
+
+              layout.add (std::make_unique<AudioParameterFloat> (
+                  ParameterID { "output", 1 }, "Output",
+                  NormalisableRange<float> (-12.0f, 12.0f, 0.1f), 0.0f,
+                  AudioParameterFloatAttributes().withStringFromValueFunction (
+                      [] (float v, int) { return String (v, 1) + " dB"; })));
+
+              layout.add (std::make_unique<AudioParameterChoice> (
+                  ParameterID { "mode", 1 }, "Key Mode",
+                  StringArray { "Auto", "Major", "Minor", "Chromatic" }, 0));
+
+              layout.add (std::make_unique<AudioParameterChoice> (
+                  ParameterID { "root", 1 }, "Root Note",
+                  StringArray { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" }, 0));
+
+              return layout;
+          }
+
+          void CandyTuneProcessor::prepareToPlay (double sampleRate, int)
+          {
+              dsp.prepare (sampleRate);
+              setLatencySamples (dsp.getLatency());
+          }
+
+          bool CandyTuneProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
+          {
+              return layouts.getMainInputChannelSet()  == juce::AudioChannelSet::stereo()
+                  && layouts.getMainOutputChannelSet() == juce::AudioChannelSet::stereo();
+          }
+
+          void CandyTuneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+          {
+              juce::ScopedNoDenormals noDenormals;
+
+              if (buffer.getNumChannels() < 2)
+                  return;
+
+              const float speed = *apvts.getRawParameterValue ("speed");
+
+              dsp.setParams (*apvts.getRawParameterValue ("amount"),
+                             400.0f * std::pow (0.0025f, speed),
+                             *apvts.getRawParameterValue ("shift"),
+                             *apvts.getRawParameterValue ("mix"),
+                             *apvts.getRawParameterValue ("output"),
+                             (int) *apvts.getRawParameterValue ("mode"),
+                             (int) *apvts.getRawParameterValue ("root"));
+
+              dsp.process (buffer.getWritePointer (0), buffer.getWritePointer (1), buffer.getNumSamples());
+
+              detRoot.store (dsp.getDetectedRoot());
+              detMinor.store (dsp.isDetectedMinor());
+              inMidi.store (dsp.getInputMidi());
+              targetMidi.store (dsp.getTargetMidi());
+              scaleMask.store (dsp.getScaleMask());
+          }
+
+          juce::AudioProcessorEditor* CandyTuneProcessor::createEditor()
+          {
+              return new CandyTuneEditor (*this);
+          }
+
+          void CandyTuneProcessor::getStateInformation (juce::MemoryBlock& destData)
+          {
+              if (auto xml = apvts.copyState().createXml())
+                  copyXmlToBinary (*xml, destData);
+          }
+
+          void CandyTuneProcessor::setStateInformation (const void* data, int sizeInBytes)
+          {
+              if (auto xml = getXmlFromBinary (data, sizeInBytes))
+                  if (xml->hasTagName (apvts.state.getType()))
+                      apvts.replaceState (juce::ValueTree::fromXml (*xml));
+          }
+
+          juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
+          {
+              return new CandyTuneProcessor();
+          }
+          CT_EOF
+          cat > Source/PluginEditor.h << 'CT_EOF'
+          #pragma once
+          #include <juce_audio_processors/juce_audio_processors.h>
+          #include <juce_audio_utils/juce_audio_utils.h>
+          #include <array>
+          #include <memory>
+          #include <vector>
+          #include "PluginProcessor.h"
+
+          // Knobs drawn as peppermint swirl candies
+          class CandyLookAndFeel : public juce::LookAndFeel_V4
+          {
+          public:
+              void drawRotarySlider (juce::Graphics& g, int x, int y, int width, int height,
+                                     float sliderPosProportional, float rotaryStartAngle,
+                                     float rotaryEndAngle, juce::Slider& slider) override;
+
+              juce::Label* createSliderTextBox (juce::Slider& slider) override;
+          };
+
+          class CandyTuneEditor : public juce::AudioProcessorEditor, private juce::Timer
+          {
+          public:
+              explicit CandyTuneEditor (CandyTuneProcessor&);
+              ~CandyTuneEditor() override;
+
+              void paint (juce::Graphics&) override;
+              void resized() override;
+              void mouseDown (const juce::MouseEvent&) override;
+
+          private:
+              void timerCallback() override;
+              void drawBackground (juce::Graphics&, int w, int h) const;
+              void drawKeyPanel (juce::Graphics&) const;
+              void drawGumdrops (juce::Graphics&) const;
+              void drawPills (juce::Graphics&) const;
+              void setChoice (const char* id, int index);
+
+              CandyTuneProcessor& proc;
+              CandyLookAndFeel look;
+
+              struct Knob
+              {
+                  juce::Slider slider;
+                  juce::Label label;
+                  std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> attachment;
+              };
+              std::array<Knob, 5> knobs;
+
+              struct Bubble { float x, y, r, speed, phase; };
+              std::vector<Bubble> bubbles;
+              juce::Random rnd;
+
+              juce::Image background;
+              float t = 0.0f;
+              int mode = 0, root = 0;
+
+              JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (CandyTuneEditor)
+          };
+          CT_EOF
+          cat > Source/PluginEditor.cpp << 'CT_EOF'
+          #include "PluginEditor.h"
+
+          namespace
+          {
+              using Col = juce::Colour;
+
+              constexpr int   kWidth  = 720;
+              constexpr int   kHeight = 548;
+              constexpr float kTwoPi  = juce::MathConstants<float>::twoPi;
+
+              const Col berry (0xff8a2f6a);
+              const Col hotPink (0xffff6fae);
+
+              const Col candyCols[5] = { Col (0xffff7fb5), Col (0xff6fd9bd), Col (0xffffbe55), Col (0xffa98bff), Col (0xff6fc3ff) };
+              const char* noteNames[12] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
+
+              juce::Rectangle<int> labelRect (int i)  { return { 36 + i * 129 + 14, 168, 101, 24 }; }
+              juce::Rectangle<int> sliderRect (int i) { return { 36 + i * 129 + 4, 190, 121, 166 }; }
+              juce::Rectangle<float> pillRect (int i) { return { 79.0f + (float) i * 144.0f, 470.0f, 130.0f, 36.0f }; }
+              juce::Point<float> gumdropCentre (int pc) { return { 60.0f + (float) pc * 54.5f, 410.0f }; }
+              const juce::Rectangle<float> keyPanel (452.0f, 50.0f, 232.0f, 104.0f);
+
+              Col gumdropColour (int pc) { return Col::fromHSV ((float) pc / 12.0f, 0.42f, 1.0f, 1.0f); }
+
+              juce::Font bold (float size) { return juce::Font (juce::FontOptions (size, juce::Font::bold)); }
+
+              void drawHeart (juce::Graphics& g, float cx, float cy, float s, Col c)
+              {
+                  juce::Path p;
+                  p.startNewSubPath (cx, cy + s * 0.35f);
+                  p.cubicTo (cx - s * 0.9f, cy - s * 0.1f, cx - s * 0.45f, cy - s * 0.85f, cx, cy - s * 0.35f);
+                  p.cubicTo (cx + s * 0.45f, cy - s * 0.85f, cx + s * 0.9f, cy - s * 0.1f, cx, cy + s * 0.35f);
+                  p.closeSubPath();
+                  g.setColour (c);
+                  g.fillPath (p);
+              }
+
+              void drawGumdrop (juce::Graphics& g, float cx, float cy, float d, Col col, float alpha, int seed)
+              {
+                  g.setColour (Col (0x30b0488e).withMultipliedAlpha (alpha));
+                  g.fillEllipse (cx - d * 0.45f, cy + d * 0.28f, d * 0.9f, d * 0.22f);
+
+                  const juce::Rectangle<float> body (cx - d * 0.5f, cy - d * 0.5f, d, d * 0.92f);
+                  g.setGradientFill (juce::ColourGradient (col.brighter (0.35f).withAlpha (alpha), body.getX(), body.getY(),
+                                                           col.darker (0.15f).withAlpha (alpha), body.getRight(), body.getBottom(), false));
+                  g.fillEllipse (body);
+
+                  for (int i = 0; i < 16; ++i)                              // sugar crystals
+                  {
+                      const float a = (float) ((i * 53 + seed * 31) % 360) * kTwoPi / 360.0f;
+                      const float r = d * 0.42f * (0.25f + 0.75f * (float) ((i * 37 + seed * 17) % 100) / 100.0f);
+                      g.setColour (juce::Colours::white.withAlpha (0.55f * alpha));
+                      g.fillEllipse (cx + std::cos (a) * r - 1.0f, cy + std::sin (a) * r * 0.9f - 1.0f, 2.0f, 2.0f);
+                  }
+                  g.setColour (juce::Colours::white.withAlpha (0.7f * alpha));
+                  g.fillEllipse (cx - d * 0.3f, cy - d * 0.36f, d * 0.26f, d * 0.16f);
+              }
+          }
+
+          //==============================================================================
+          void CandyLookAndFeel::drawRotarySlider (juce::Graphics& g, int x, int y, int width, int height,
+                                                   float pos, float startAngle, float endAngle, juce::Slider& slider)
+          {
+              const int idx = (int) slider.getProperties().getWithDefault ("candy", 0);
+              const Col base = candyCols[idx % 5];
+
+              auto bounds = juce::Rectangle<float> ((float) x, (float) y, (float) width, (float) height).reduced (2.0f);
+              const float radius = juce::jmin (bounds.getWidth(), bounds.getHeight()) * 0.5f;
+              const auto c = bounds.getCentre();
+              const float angle = startAngle + pos * (endAngle - startAngle);
+              auto dir = [] (float a) { return juce::Point<float> (std::sin (a), -std::cos (a)); };
+
+              // sprinkles show the value
+              for (int i = 0; i < 13; ++i)
+              {
+                  const float f = (float) i / 12.0f;
+                  const float a = startAngle + f * (endAngle - startAngle);
+                  const auto p = c + dir (a) * (radius - 5.0f);
+                  juce::Path sp;
+                  sp.addRoundedRectangle (-6.0f, -2.3f, 12.0f, 4.6f, 2.3f);
+                  sp.applyTransform (juce::AffineTransform::rotation (a).translated (p.x, p.y));
+                  g.setColour (f <= pos + 0.001f ? base : Col (0x77ffffff));
+                  g.fillPath (sp);
+              }
+
+              // peppermint candy
+              const float Rd = radius * 0.78f;
+              g.setColour (Col (0x38b0488e));
+              g.fillEllipse (c.x - Rd, c.y - Rd + 6.0f, Rd * 2.0f, Rd * 2.0f);
+              g.setColour (juce::Colours::white);
+              g.fillEllipse (c.x - Rd, c.y - Rd, Rd * 2.0f, Rd * 2.0f);
+
+              for (int k = 0; k < 10; ++k)
+              {
+                  const float a0 = angle + (float) k * kTwoPi / 10.0f;
+                  juce::Path wedge;
+                  wedge.addPieSegment (c.x - Rd, c.y - Rd, Rd * 2.0f, Rd * 2.0f, a0, a0 + kTwoPi / 20.0f, 0.0f);
+                  g.setColour (base);
+                  g.fillPath (wedge);
+              }
+
+              g.setColour (juce::Colours::white);
+              g.drawEllipse (c.x - Rd, c.y - Rd, Rd * 2.0f, Rd * 2.0f, 5.0f);
+              g.setColour (base.darker (0.25f).withAlpha (0.55f));
+              g.drawEllipse (c.x - Rd - 2.5f, c.y - Rd - 2.5f, Rd * 2.0f + 5.0f, Rd * 2.0f + 5.0f, 1.3f);
+
+              // glossy shine
+              g.setGradientFill (juce::ColourGradient (juce::Colours::white.withAlpha (0.8f), c.x - Rd * 0.42f, c.y - Rd * 0.5f,
+                                                       juce::Colours::white.withAlpha (0.0f), c.x - Rd * 0.42f + Rd * 0.7f, c.y - Rd * 0.5f, true));
+              g.fillEllipse (c.x - Rd, c.y - Rd, Rd * 2.0f, Rd * 2.0f);
+
+              // little centre button and pointer
+              g.setColour (juce::Colours::white);
+              g.fillEllipse (c.x - Rd * 0.2f, c.y - Rd * 0.2f, Rd * 0.4f, Rd * 0.4f);
+              g.setColour (base);
+              g.drawEllipse (c.x - Rd * 0.2f, c.y - Rd * 0.2f, Rd * 0.4f, Rd * 0.4f, 2.0f);
+              drawHeart (g, c.x, c.y, Rd * 0.2f, base);
+
+              const auto pp = c + dir (angle) * (Rd * 0.80f);
+              g.setColour (juce::Colours::white);
+              g.fillEllipse (pp.x - 5.5f, pp.y - 5.5f, 11.0f, 11.0f);
+              g.setColour (berry);
+              g.drawEllipse (pp.x - 5.5f, pp.y - 5.5f, 11.0f, 11.0f, 1.6f);
+          }
+
+          juce::Label* CandyLookAndFeel::createSliderTextBox (juce::Slider& slider)
+          {
+              auto* l = LookAndFeel_V4::createSliderTextBox (slider);
+              l->setFont (bold (15.0f));
+              l->setJustificationType (juce::Justification::centred);
+              return l;
+          }
+
+          //==============================================================================
+          CandyTuneEditor::CandyTuneEditor (CandyTuneProcessor& p)
+              : AudioProcessorEditor (&p), proc (p)
+          {
+              struct Def { const char* id; const char* text; };
+              static const Def defs[5] = {
+                  { "amount", "AMOUNT" }, { "speed", "SPEED" }, { "shift", "SHIFT" }, { "mix", "MIX" }, { "output", "OUTPUT" }
+              };
+
+              for (size_t i = 0; i < knobs.size(); ++i)
+              {
+                  auto& k = knobs[i];
+
+                  k.slider.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
+                  k.slider.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 92, 24);
+                  k.slider.setRotaryParameters (juce::MathConstants<float>::pi * 1.25f,
+                                                juce::MathConstants<float>::pi * 2.75f, true);
+                  k.slider.setLookAndFeel (&look);
+                  k.slider.getProperties().set ("candy", (int) i);
+                  k.slider.setColour (juce::Slider::textBoxTextColourId, berry);
+                  k.slider.setColour (juce::Slider::textBoxBackgroundColourId, Col (0xd9ffffff));
+                  k.slider.setColour (juce::Slider::textBoxOutlineColourId, Col (0xffffb3d6));
+                  addAndMakeVisible (k.slider);
+
+                  k.label.setText (defs[i].text, juce::dontSendNotification);
+                  k.label.setJustificationType (juce::Justification::centred);
+                  k.label.setFont (bold (15.0f));
+                  k.label.setColour (juce::Label::textColourId, berry);
+                  addAndMakeVisible (k.label);
+
+                  k.attachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (
+                      proc.apvts, defs[i].id, k.slider);
+
+                  if (auto* param = proc.apvts.getParameter (defs[i].id))
+                      k.slider.setDoubleClickReturnValue (true, param->convertFrom0to1 (param->getDefaultValue()));
+              }
+
+              for (int i = 0; i < 18; ++i)
+              {
+                  Bubble b;
+                  b.x = rnd.nextFloat() * (float) kWidth;
+                  b.y = rnd.nextFloat() * (float) kHeight;
+                  b.r = 6.0f + rnd.nextFloat() * 22.0f;
+                  b.speed = 0.15f + rnd.nextFloat() * 0.45f;
+                  b.phase = rnd.nextFloat() * kTwoPi;
+                  bubbles.push_back (b);
+              }
+
+              setOpaque (true);
+              setSize (kWidth, kHeight);
+              startTimerHz (30);
+          }
+
+          CandyTuneEditor::~CandyTuneEditor()
+          {
+              stopTimer();
+              for (auto& k : knobs)
+                  k.slider.setLookAndFeel (nullptr);
+          }
+
+          void CandyTuneEditor::setChoice (const char* id, int index)
+          {
+              if (auto* p = dynamic_cast<juce::AudioParameterChoice*> (proc.apvts.getParameter (id)))
+              {
+                  p->beginChangeGesture();
+                  *p = index;
+                  p->endChangeGesture();
+              }
+          }
+
+          void CandyTuneEditor::mouseDown (const juce::MouseEvent& e)
+          {
+              const auto pos = e.position;
+
+              for (int i = 0; i < 4; ++i)
+                  if (pillRect (i).contains (pos))
+                  {
+                      setChoice ("mode", i);
+                      return;
+                  }
+
+              for (int pc = 0; pc < 12; ++pc)
+                  if (gumdropCentre (pc).getDistanceFrom (pos) < 24.0f)
+                  {
+                      setChoice ("root", pc);
+                      if (mode == 0 || mode == 3)
+                          setChoice ("mode", 1);      // picking a note means "I choose the key myself"
+                      return;
+                  }
+          }
+
+          void CandyTuneEditor::timerCallback()
+          {
+              t += 1.0f / 30.0f;
+              mode = (int) *proc.apvts.getRawParameterValue ("mode");
+              root = (int) *proc.apvts.getRawParameterValue ("root");
+
+              for (auto& b : bubbles)
+              {
+                  b.y -= b.speed;
+                  b.x += std::sin (b.phase + t * 0.6f) * 0.25f;
+                  if (b.y < -b.r) { b.y = (float) kHeight + b.r; b.x = rnd.nextFloat() * (float) kWidth; }
+              }
+              repaint();
+          }
+
+          //==============================================================================
+          void CandyTuneEditor::drawBackground (juce::Graphics& g, int w, int h) const
+          {
+              const float fw = (float) w, fh = (float) h;
+
+              // cotton-candy sky
+              juce::ColourGradient sky (Col (0xffffe0f0), 0.0f, 0.0f, Col (0xffd3f0ff), 0.0f, fh, false);
+              sky.addColour (0.45, Col (0xffeadcff));
+              g.setGradientFill (sky);
+              g.fillAll();
+
+              // sprinkles scattered around
+              static const Col sprinkleCols[6] = { Col (0xffff9cc7), Col (0xff9fe8d2), Col (0xffffd37a), Col (0xffbba4ff), Col (0xff8fd0ff), Col (0xffffffff) };
+              for (int i = 0; i < 70; ++i)
+              {
+                  const float sx = (float) ((i * 97 + 31) % 700) + 10.0f;
+                  const float sy = 70.0f + (float) ((i * 211 + 17) % 440);
+                  juce::Path sp;
+                  sp.addRoundedRectangle (-5.0f, -1.8f, 10.0f, 3.6f, 1.8f);
+                  sp.applyTransform (juce::AffineTransform::rotation ((float) (i * 41 % 180) * kTwoPi / 360.0f * 2.0f).translated (sx, sy));
+                  g.setColour (sprinkleCols[i % 6].withAlpha (0.75f));
+                  g.fillPath (sp);
+              }
+
+              // strawberry icing with drips along the top
+              g.setColour (Col (0xffff8ebf));
+              g.fillRect (0.0f, 0.0f, fw, 26.0f);
+              for (float x = 0.0f; x < fw + 44.0f; x += 44.0f)
+                  g.fillEllipse (x - 4.0f, 10.0f, 52.0f, 32.0f);
+              static const float dripX[8]   = { 40, 130, 215, 330, 420, 515, 590, 680 };
+              static const float dripLen[8] = { 34, 54, 40, 62, 36, 50, 42, 56 };
+              for (int i = 0; i < 8; ++i)
+                  g.fillRoundedRectangle (dripX[i] - 11.0f, 20.0f, 22.0f, dripLen[i], 11.0f);
+              g.setColour (juce::Colours::white.withAlpha (0.45f));
+              g.fillRoundedRectangle (14.0f, 7.0f, fw - 28.0f, 5.0f, 2.5f);
+              g.setColour (Col (0xffff5fa0).withAlpha (0.35f));
+              g.fillRect (0.0f, 0.0f, fw, 3.0f);
+
+              // title
+              g.setFont (bold (50.0f));
+              g.setColour (Col (0xffff6fae).withAlpha (0.55f));
+              g.drawText ("CANDY TUNE", 39, 63, 400, 56, juce::Justification::centredLeft);
+              g.setColour (juce::Colours::white);
+              g.drawText ("CANDY TUNE", 36, 60, 400, 56, juce::Justification::centredLeft);
+              g.setFont (bold (14.0f));
+              g.setColour (berry);
+              g.drawText ("sweet auto-key vocal tuner", 40, 118, 320, 20, juce::Justification::centredLeft);
+              drawHeart (g, 398.0f, 86.0f, 16.0f, hotPink);
+              drawHeart (g, 424.0f, 70.0f, 10.0f, Col (0xffbba4ff));
+
+              // glossy plates behind the knob names
+              for (int i = 0; i < 5; ++i)
+              {
+                  const auto r = labelRect (i).toFloat();
+                  g.setColour (Col (0xe6ffffff));
+                  g.fillRoundedRectangle (r, 12.0f);
+                  g.setColour (candyCols[i]);
+                  g.drawRoundedRectangle (r, 12.0f, 2.0f);
+              }
+
+              // peppermint stripe along the bottom
+              g.saveState();
+              g.reduceClipRegion (juce::Rectangle<int> (0, h - 20, w, 20));
+              g.setColour (juce::Colours::white);
+              g.fillRect (0, h - 20, w, 20);
+              g.setColour (Col (0xffff8ebf));
+              for (float x = -40.0f; x < fw + 40.0f; x += 32.0f)
+              {
+                  juce::Path p;
+                  p.startNewSubPath (x, fh);
+                  p.lineTo (x + 16.0f, fh);
+                  p.lineTo (x + 36.0f, fh - 20.0f);
+                  p.lineTo (x + 20.0f, fh - 20.0f);
+                  p.closeSubPath();
+                  g.fillPath (p);
+              }
+              g.restoreState();
+              g.setColour (Col (0xffff6fae).withAlpha (0.4f));
+              g.fillRect (0.0f, fh - 22.0f, fw, 2.0f);
+          }
+
+          void CandyTuneEditor::drawKeyPanel (juce::Graphics& g) const
+          {
+              g.setColour (Col (0x30b0488e));
+              g.fillRoundedRectangle (keyPanel.translated (0.0f, 5.0f), 22.0f);
+              g.setColour (juce::Colours::white);
+              g.fillRoundedRectangle (keyPanel, 22.0f);
+              g.setColour (hotPink);
+              g.drawRoundedRectangle (keyPanel, 22.0f, 3.0f);
+              g.setColour (Col (0xffffe0f0));
+              g.fillRoundedRectangle (keyPanel.reduced (8.0f).removeFromTop (22.0f), 11.0f);
+
+              g.setFont (bold (12.0f));
+              g.setColour (berry);
+              g.drawText (mode == 0 ? "DETECTED KEY" : mode == 3 ? "ALL NOTES" : "KEY (YOUR PICK)",
+                          keyPanel.getX() + 10.0f, keyPanel.getY() + 11.0f, keyPanel.getWidth() - 20.0f, 20.0f,
+                          juce::Justification::centred);
+
+              const int detRoot = proc.detRoot.load();
+              const bool detMinor = proc.detMinor.load();
+
+              juce::String big, small;
+              if (mode == 0)
+              {
+                  if (detRoot >= 0)
+                  {
+                      big = juce::String (noteNames[detRoot]) + (detMinor ? " MINOR" : " MAJOR");
+                      const int rel = detMinor ? (detRoot + 3) % 12 : (detRoot + 9) % 12;
+                      small = "same notes as " + juce::String (noteNames[rel]) + (detMinor ? " major" : " minor");
+                  }
+                  else
+                  {
+                      const int dots = 1 + ((int) (t * 2.5f) % 3);
+                      big = "LISTENING" + juce::String ("...").substring (0, dots);
+                      small = "sing something sweet";
+                  }
+              }
+              else if (mode == 3)  { big = "CHROMATIC"; small = "every note is allowed"; }
+              else                 { big = juce::String (noteNames[root]) + (mode == 2 ? " MINOR" : " MAJOR"); small = "set by you"; }
+
+              g.setFont (bold (30.0f));
+              g.setColour (berry);
+              g.drawText (big, keyPanel.getX(), keyPanel.getY() + 34.0f, keyPanel.getWidth(), 40.0f, juce::Justification::centred);
+              g.setFont (bold (12.0f));
+              g.setColour (Col (0xffb86aa0));
+              g.drawText (small, keyPanel.getX(), keyPanel.getY() + 74.0f, keyPanel.getWidth(), 20.0f, juce::Justification::centred);
+          }
+
+          void CandyTuneEditor::drawGumdrops (juce::Graphics& g) const
+          {
+              const int mask = proc.scaleMask.load();
+              const float im = proc.inMidi.load(), tm = proc.targetMidi.load();
+              const int curPc = im >= 0.0f ? ((int) std::lround (im) % 12 + 12) % 12 : -1;
+              const int tgtPc = tm >= 0.0f ? ((int) std::lround (tm) % 12 + 12) % 12 : -1;
+
+              int shownRoot = -1;
+              if (mode == 0) shownRoot = proc.detRoot.load();
+              else if (mode == 1 || mode == 2) shownRoot = root;
+
+              g.setFont (bold (12.0f));
+
+              for (int pc = 0; pc < 12; ++pc)
+              {
+                  const bool inScale = ((mask >> pc) & 1) != 0 && mode != 3;
+                  const bool chroma = (mode == 3);
+                  const auto c = gumdropCentre (pc);
+                  const float bounce = (pc == curPc) ? -7.0f * std::abs (std::sin (t * 9.0f)) : 0.0f;
+
+                  if (pc == curPc)
+                  {
+                      g.setGradientFill (juce::ColourGradient (juce::Colours::white.withAlpha (0.9f), c.x, c.y + bounce,
+                                                               juce::Colours::white.withAlpha (0.0f), c.x + 34.0f, c.y + bounce, true));
+                      g.fillEllipse (c.x - 34.0f, c.y + bounce - 34.0f, 68.0f, 68.0f);
+                  }
+
+                  Col col = gumdropColour (pc);
+                  float alpha = 1.0f, d = 38.0f;
+                  if (! inScale && ! chroma) { col = col.withMultipliedSaturation (0.25f); alpha = 0.55f; d = 30.0f; }
+                  drawGumdrop (g, c.x, c.y + bounce, d, col, alpha, pc);
+
+                  if (pc == shownRoot)
+                  {
+                      juce::Path star;
+                      star.addStar ({ c.x, c.y - 33.0f + bounce }, 5, 4.5f, 10.0f, 0.0f);
+                      g.setColour (Col (0xffffd23a));
+                      g.fillPath (star);
+                      g.setColour (berry);
+                      g.strokePath (star, juce::PathStrokeType (1.2f));
+                  }
+
+                  if (pc == tgtPc)
+                  {
+                      const float pulse = 0.6f + 0.4f * std::sin (t * 10.0f);
+                      juce::Path sp;
+                      sp.addStar ({ c.x + 17.0f, c.y - 18.0f + bounce }, 4, 2.0f * pulse, 7.0f * pulse, 0.0f);
+                      g.setColour (Col (0xfffff27a));
+                      g.fillPath (sp);
+                  }
+
+                  g.setColour ((inScale || chroma) ? berry : Col (0xffcaa0c0));
+                  g.drawText (noteNames[pc], (int) c.x - 20, (int) c.y + 26, 40, 16, juce::Justification::centred);
+              }
+          }
+
+          void CandyTuneEditor::drawPills (juce::Graphics& g) const
+          {
+              static const char* names[4] = { "AUTO KEY", "MAJOR", "MINOR", "ALL NOTES" };
+              for (int i = 0; i < 4; ++i)
+              {
+                  const auto r = pillRect (i);
+                  const bool sel = (i == mode);
+
+                  g.setColour (Col (0x30b0488e));
+                  g.fillRoundedRectangle (r.translated (0.0f, 3.0f), 18.0f);
+                  if (sel)
+                      g.setGradientFill (juce::ColourGradient (Col (0xffff9cc7), r.getX(), r.getY(), Col (0xffff5fa0), r.getX(), r.getBottom(), false));
+                  else
+                      g.setColour (Col (0xe6ffffff));
+                  g.fillRoundedRectangle (r, 18.0f);
+                  g.setColour (sel ? Col (0xffff4f98) : Col (0xffffb3d6));
+                  g.drawRoundedRectangle (r, 18.0f, 2.0f);
+                  g.setColour (juce::Colours::white.withAlpha (sel ? 0.45f : 0.0f));
+                  g.fillRoundedRectangle (r.getX() + 16.0f, r.getY() + 4.0f, r.getWidth() - 32.0f, 5.0f, 2.5f);
+
+                  g.setFont (bold (14.0f));
+                  g.setColour (sel ? juce::Colours::white : berry);
+                  g.drawText (names[i], r.toNearestInt(), juce::Justification::centred);
+              }
+          }
+
+          void CandyTuneEditor::paint (juce::Graphics& g)
+          {
+              if (background.isValid())
+                  g.drawImageAt (background, 0, 0);
+              else
+                  drawBackground (g, getWidth(), getHeight());
+
+              for (const auto& b : bubbles)                       // soft floating candy bubbles
+              {
+                  g.setColour (juce::Colours::white.withAlpha (0.16f));
+                  g.fillEllipse (b.x - b.r, b.y - b.r, b.r * 2.0f, b.r * 2.0f);
+                  g.setColour (juce::Colours::white.withAlpha (0.5f));
+                  g.drawEllipse (b.x - b.r, b.y - b.r, b.r * 2.0f, b.r * 2.0f, 1.2f);
+                  g.fillEllipse (b.x - b.r * 0.5f, b.y - b.r * 0.6f, b.r * 0.35f, b.r * 0.22f);
+              }
+
+              drawKeyPanel (g);
+              drawGumdrops (g);
+              drawPills (g);
+          }
+
+          void CandyTuneEditor::resized()
+          {
+              for (size_t i = 0; i < knobs.size(); ++i)
+              {
+                  knobs[i].label.setBounds (labelRect ((int) i));
+                  knobs[i].slider.setBounds (sliderRect ((int) i));
+              }
+
+              if (getWidth() > 0 && getHeight() > 0)
+              {
+                  background = juce::Image (juce::Image::ARGB, getWidth(), getHeight(), true);
+                  juce::Graphics bg (background);
+                  drawBackground (bg, getWidth(), getHeight());
+              }
+          }
+          CT_EOF
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --config Release
+      - name: Upload plugin
+        uses: actions/upload-artifact@v4
+        with:
+          name: CandyTune-VST3-Windows
+          path: build/CandyTune_artefacts/Release/VST3/
