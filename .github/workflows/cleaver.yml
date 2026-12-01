@@ -1,0 +1,364 @@
+name: Build Vocal Cleaver VST3
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/cleaver.yml"
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Write plugin source files
+        run: |
+          mkdir -p VocalCleaver/Source
+          cat > VocalCleaver/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.22)
+          set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+          project(VocalCleaver VERSION 1.0.0 LANGUAGES C CXX)
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+          include(FetchContent)
+          FetchContent_Declare(JUCE
+              GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
+              GIT_TAG 8.0.4
+              GIT_SHALLOW ON)
+          FetchContent_MakeAvailable(JUCE)
+
+          juce_add_plugin(VocalCleaver
+              COMPANY_NAME "Sharad"
+              PLUGIN_MANUFACTURER_CODE Shrd
+              PLUGIN_CODE Vclv
+              FORMATS VST3
+              PRODUCT_NAME "Vocal Cleaver"
+              IS_SYNTH FALSE
+              NEEDS_MIDI_INPUT FALSE
+              NEEDS_MIDI_OUTPUT FALSE
+              VST3_CATEGORIES Fx
+              COPY_PLUGIN_AFTER_BUILD FALSE)
+
+          target_sources(VocalCleaver PRIVATE Source/Cleaver.cpp)
+
+          target_compile_definitions(VocalCleaver PUBLIC
+              JUCE_WEB_BROWSER=0
+              JUCE_USE_CURL=0
+              JUCE_VST3_CAN_REPLACE_VST2=0)
+
+          target_link_libraries(VocalCleaver
+              PRIVATE juce::juce_audio_utils
+              PUBLIC juce::juce_recommended_config_flags
+                     juce::juce_recommended_warning_flags)
+          EOF
+          cat > VocalCleaver/Source/Cleaver.cpp <<'EOF'
+          #include <juce_audio_utils/juce_audio_utils.h>
+          #include <algorithm>
+          #include <atomic>
+          #include <cmath>
+          #include <vector>
+
+          using namespace juce;
+
+          static constexpr int kMaxSeconds = 60;
+
+          struct Slice { int start, end; bool empty; };
+
+          //==============================================================================
+          static AudioProcessorValueTreeState::ParameterLayout makeLayout()
+          {
+              std::vector<std::unique_ptr<RangedAudioParameter>> p;
+              auto f = [&] (const char* id, const char* name, float lo, float hi, float def)
+              {
+                  p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { id, 1 }, name, NormalisableRange<float> (lo, hi), def));
+              };
+              p.push_back (std::make_unique<AudioParameterChoice> (ParameterID { "mode", 1 }, "Chop Style",
+                                                                   StringArray { "Transient", "Silence", "Grid" }, 0));
+              f ("sens", "Sensitivity", 0.0f, 1.0f, 0.5f);
+              f ("minlen", "Min Length", 30.0f, 1500.0f, 120.0f);
+              f ("floor", "Silence Gate", -70.0f, -20.0f, -45.0f);
+              f ("fade", "Fade", 0.0f, 40.0f, 8.0f);
+              f ("dry", "Dry", 0.0f, 1.0f, 1.0f);
+              f ("audlvl", "Slice Volume", 0.0f, 1.0f, 0.9f);
+              p.push_back (std::make_unique<AudioParameterChoice> (ParameterID { "grid", 1 }, "Grid Slices",
+                                                                   StringArray { "4 slices", "8 slices", "16 slices", "32 slices", "64 slices" }, 2));
+              p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "arm", 1 }, "Rec On Play", false));
+              p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "shuffle", 1 }, "Shuffle Loop", false));
+              return { p.begin(), p.end() };
+          }
+
+          //==============================================================================
+          class CleaverProcessor : public AudioProcessor
+          {
+          public:
+              CleaverProcessor()
+                  : AudioProcessor (BusesProperties().withInput ("Input", AudioChannelSet::stereo(), true)
+                                                     .withOutput ("Output", AudioChannelSet::stereo(), true)),
+                    apvts (*this, nullptr, "CLEAVER", makeLayout())
+              {
+                  pMode = apvts.getRawParameterValue ("mode");
+                  pSens = apvts.getRawParameterValue ("sens");
+                  pMinLen = apvts.getRawParameterValue ("minlen");
+                  pFloor = apvts.getRawParameterValue ("floor");
+                  pFade = apvts.getRawParameterValue ("fade");
+                  pDry = apvts.getRawParameterValue ("dry");
+                  pAud = apvts.getRawParameterValue ("audlvl");
+                  pGrid = apvts.getRawParameterValue ("grid");
+                  pArm = apvts.getRawParameterValue ("arm");
+                  pShuffle = apvts.getRawParameterValue ("shuffle");
+              }
+
+              const String getName() const override { return "Vocal Cleaver"; }
+              bool acceptsMidi() const override { return false; }
+              bool producesMidi() const override { return false; }
+              bool isMidiEffect() const override { return false; }
+              double getTailLengthSeconds() const override { return 0.0; }
+              int getNumPrograms() override { return 1; }
+              int getCurrentProgram() override { return 0; }
+              void setCurrentProgram (int) override {}
+              const String getProgramName (int) override { return {}; }
+              void changeProgramName (int, const String&) override {}
+              bool hasEditor() const override { return true; }
+              AudioProcessorEditor* createEditor() override;
+
+              bool isBusesLayoutSupported (const BusesLayout& l) const override
+              {
+                  const auto o = l.getMainOutputChannelSet();
+                  return (o == AudioChannelSet::stereo() || o == AudioChannelSet::mono()) && o == l.getMainInputChannelSet();
+              }
+
+              void prepareToPlay (double sr, int) override
+              {
+                  sampleRate = sr;
+                  const int len = (int) (sr * kMaxSeconds);
+                  if (cap.getNumSamples() != len)
+                  {
+                      {
+                          const SpinLock::ScopedLockType sl (bufLock);
+                          cap.setSize (2, len, false, true, false);
+                      }
+                      recording.store (false);
+                      recPos.store (0);
+                      needClear.store (true);
+                  }
+              }
+
+              void releaseResources() override {}
+
+              void getStateInformation (MemoryBlock& dest) override
+              {
+                  auto state = apvts.copyState();
+                  std::unique_ptr<XmlElement> xml (state.createXml());
+                  copyXmlToBinary (*xml, dest);
+              }
+
+              void setStateInformation (const void* data, int size) override
+              {
+                  std::unique_ptr<XmlElement> xml (getXmlFromBinary (data, size));
+                  if (xml != nullptr && xml->hasTagName (apvts.state.getType()))
+                      apvts.replaceState (ValueTree::fromXml (*xml));
+              }
+
+              //==========================================================================
+              void beginRecord()
+              {
+                  audActive = false;
+                  recPos.store (0);
+                  needClear.store (true);
+                  recording.store (true);
+              }
+
+              void endRecord()
+              {
+                  if (recording.exchange (false)) needChop.store (true);
+              }
+
+              void processBlock (AudioBuffer<float>& buffer, MidiBuffer&) override
+              {
+                  ScopedNoDenormals noDenormals;
+                  const int n = buffer.getNumSamples();
+                  const int nCh = buffer.getNumChannels();
+                  if (n < 1 || nCh < 1 || cap.getNumSamples() == 0) return;
+
+                  bool hostPlaying = false;
+                  if (auto* ph = getPlayHead())
+                      if (auto pos = ph->getPosition())
+                          hostPlaying = pos->getIsPlaying();
+                  if (pArm->load() > 0.5f)
+                  {
+                      if (hostPlaying && ! wasPlaying) beginRecord();
+                      if (! hostPlaying && wasPlaying) endRecord();
+                  }
+                  wasPlaying = hostPlaying;
+
+                  float* L = buffer.getWritePointer (0);
+                  float* R = nCh > 1 ? buffer.getWritePointer (1) : nullptr;
+
+                  if (recording.load())
+                  {
+                      const int capLen = cap.getNumSamples();
+                      int pos = recPos.load();
+                      const int num = jmin (n, capLen - pos);
+                      if (num > 0)
+                      {
+                          cap.copyFrom (0, pos, L, num);
+                          cap.copyFrom (1, pos, R != nullptr ? R : L, num);
+                          pos += num;
+                          recPos.store (pos);
+                      }
+                      if (pos >= capLen) endRecord();
+                  }
+
+                  const int req = audReq.load();
+                  if (req != lastAudReq)
+                  {
+                      lastAudReq = req;
+                      if (! recording.load())
+                      {
+                          audStartL = audStart.load(); audEndL = audEnd.load();
+                          audPos = audStartL;
+                          audActive = audEndL > audStartL && audEndL <= recPos.load();
+                      }
+                  }
+
+                  const float dry = pDry->load(), lvl = pAud->load();
+                  const float* ca = cap.getReadPointer (0);
+                  const float* cb = cap.getReadPointer (1);
+                  for (int i = 0; i < n; ++i)
+                  {
+                      float aL = 0.0f, aR = 0.0f;
+                      if (audActive)
+                      {
+                          if (audPos < audEndL)
+                          {
+                              const float g = jmin (1.0f, (float) (audPos - audStartL) / 96.0f, (float) (audEndL - audPos) / 96.0f) * lvl;
+                              aL = ca[audPos] * g; aR = cb[audPos] * g;
+                              ++audPos;
+                          }
+                          else
+                              audActive = false;
+                      }
+                      if (R != nullptr) { L[i] = L[i] * dry + aL; R[i] = R[i] * dry + aR; }
+                      else L[i] = L[i] * dry + 0.5f * (aL + aR);
+                  }
+                  audPlaying.store (audActive);
+                  audCur.store (audPos);
+              }
+
+              //==========================================================================
+              int recLength() const { return jmin (recPos.load(), cap.getNumSamples()); }
+              double getSampleRate2() const { return sampleRate; }
+              int viewLength() const
+              {
+                  if (recording.load()) return jmax (recLength(), (int) (sampleRate * 8.0));
+                  return jmax (recLength(), 1);
+              }
+
+              const std::vector<int>& getCuts() const { return cuts; }
+              const std::vector<Slice>& getSlices() const { return slices; }
+              const std::vector<int>& getPads() const { return pads; }
+
+              void clearCuts() { cuts.clear(); slices.clear(); pads.clear(); }
+
+              void clearAll()
+              {
+                  if (recording.load()) return;
+                  recPos.store (0);
+                  clearCuts();
+              }
+
+              int snapZero (int pos) const
+              {
+                  const SpinLock::ScopedLockType sl (bufLock);
+                  const int len = recLength();
+                  if (len < 4) return pos;
+                  const float* a = cap.getReadPointer (0);
+                  const float* b = cap.getReadPointer (1);
+                  int best = jlimit (0, len - 1, pos);
+                  float bv = 1.0e9f;
+                  for (int i = jmax (0, pos - 96); i < jmin (len, pos + 96); ++i)
+                  {
+                      const float v = std::abs (0.5f * (a[i] + b[i]));
+                      if (v < bv) { bv = v; best = i; }
+                  }
+                  return best;
+              }
+
+              void autoChop()
+              {
+                  clearCuts();
+                  const int len = recLength();
+                  if (len < 2048) return;
+                  const double sr = sampleRate;
+                  const int mode = (int) pMode->load();
+                  const float floorDb = pFloor->load(), sens = pSens->load();
+                  const int minLen = jmax (256, (int) (pMinLen->load() * 0.001 * sr));
+
+                  std::vector<int> cand;
+                  {
+                      const SpinLock::ScopedLockType sl (bufLock);
+                      const float* a = cap.getReadPointer (0);
+                      const float* b = cap.getReadPointer (1);
+                      const int hop = jmax (64, (int) (0.005 * sr));
+                      const int nF = len / hop;
+                      std::vector<float> db ((size_t) nF, -100.0f);
+                      for (int f = 0; f < nF; ++f)
+                      {
+                          double e = 0.0;
+                          for (int j = 0; j < hop; ++j) { const float v = 0.5f * (a[f * hop + j] + b[f * hop + j]); e += (double) v * v; }
+                          db[(size_t) f] = 20.0f * std::log10 ((float) std::sqrt (e / hop) + 1.0e-6f);
+                      }
+
+                      if (mode == 2)
+                      {
+                          const int div = 4 << jlimit (0, 4, (int) pGrid->load());
+                          for (int k = 1; k < div; ++k) cand.push_back ((int) ((double) len * k / div));
+                      }
+                      else if (mode == 0)
+                      {
+                          const float thr = jmap (sens, 0.0f, 1.0f, 14.0f, 3.0f);
+                          std::vector<float> flux ((size_t) nF, 0.0f);
+                          for (int f = 3; f < nF; ++f) flux[(size_t) f] = db[(size_t) f] - db[(size_t) (f - 3)];
+                          for (int f = 4; f < nF - 1; ++f)
+                              if (flux[(size_t) f] > thr && flux[(size_t) f] >= flux[(size_t) (f - 1)] && flux[(size_t) f] > flux[(size_t) (f + 1)]
+                                  && db[(size_t) f] > floorDb)
+                                  cand.push_back (jmax (0, (f - 2) * hop));
+                      }
+                      else
+                      {
+                          const int gapFrames = jmax (2, (int) (0.06 * sr / hop));
+                          int gapStart = -1;
+                          bool seenVoice = false;
+                          for (int f = 0; f < nF; ++f)
+                          {
+                              const bool voiced = db[(size_t) f] > floorDb;
+                              if (voiced)
+                              {
+                                  if (gapStart >= 0 && seenVoice && f - gapStart >= gapFrames) cand.push_back (((gapStart + f) / 2) * hop);
+                                  gapStart = -1; seenVoice = true;
+                              }
+                              else if (gapStart < 0) gapStart = f;
+                          }
+                      }
+                  }
+
+                  std::sort (cand.begin(), cand.end());
+                  cuts.push_back (0);
+                  int prev = 0;
+                  for (int c : cand)
+                  {
+                      const int s = mode == 2 ? c : snapZero (c);
+                      if (s - prev >= minLen && len - s >= minLen) { cuts.push_back (s); prev = s; }
+                  }
+                  cuts.push_back (len);
+                  rebuildSlices();
+              }
+
+              void rebuildSlices()
+              {
+                  slices.clear(); pads.clear();
+                  if (cuts.size()
