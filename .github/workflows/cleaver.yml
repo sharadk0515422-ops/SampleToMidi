@@ -361,4 +361,864 @@ jobs:
               void rebuildSlices()
               {
                   slices.clear(); pads.clear();
-                  if (cuts.size()
+                  if (cuts.size() < 2) return;
+                  const float thr = Decibels::decibelsToGain (pFloor->load());
+                  const SpinLock::ScopedLockType sl (bufLock);
+                  const float* a = cap.getReadPointer (0);
+                  const float* b = cap.getReadPointer (1);
+                  for (size_t i = 0; i + 1 < cuts.size(); ++i)
+                  {
+                      const int s = cuts[i], e = cuts[i + 1];
+                      float pk = 0.0f;
+                      for (int j = s; j < e; ++j) pk = jmax (pk, std::abs (a[j]), std::abs (b[j]));
+                      slices.push_back ({ s, e, pk < thr });
+                      if (pk >= thr) pads.push_back ((int) i);
+                  }
+              }
+
+              int addCut (int s)
+              {
+                  const int len = recLength();
+                  if (len < 2048 || cuts.size() < 2) return -1;
+                  s = snapZero (jlimit (1, len - 1, s));
+                  const int minGap = (int) (0.02 * sampleRate);
+                  for (int c : cuts) if (std::abs (c - s) < minGap) return -1;
+                  auto it = std::lower_bound (cuts.begin(), cuts.end(), s);
+                  const int idx = (int) (it - cuts.begin());
+                  cuts.insert (it, s);
+                  rebuildSlices();
+                  return idx;
+              }
+
+              void removeCut (int idx)
+              {
+                  if (idx > 0 && idx < (int) cuts.size() - 1) { cuts.erase (cuts.begin() + idx); rebuildSlices(); }
+              }
+
+              int moveCut (int idx, int s)
+              {
+                  if (idx <= 0 || idx >= (int) cuts.size() - 1) return idx;
+                  const int g = (int) (0.01 * sampleRate);
+                  const int lo = cuts[(size_t) (idx - 1)] + g, hi = cuts[(size_t) (idx + 1)] - g;
+                  if (lo >= hi) return idx;
+                  cuts[(size_t) idx] = jlimit (lo, hi, snapZero (s));
+                  rebuildSlices();
+                  return idx;
+              }
+
+              void auditionRange (int s, int e) { audStart.store (s); audEnd.store (e); audReq.fetch_add (1); }
+
+              void auditionPad (int k)
+              {
+                  if (k < 0 || k >= (int) pads.size()) return;
+                  const auto& sl = slices[(size_t) pads[(size_t) k]];
+                  auditionRange (sl.start, sl.end);
+              }
+
+              void auditionAt (int sample)
+              {
+                  for (auto& sl : slices) if (sample >= sl.start && sample < sl.end) { auditionRange (sl.start, sl.end); return; }
+              }
+
+              //==========================================================================
+              AudioBuffer<float> extract (int s, int e) const
+              {
+                  AudioBuffer<float> out (2, jmax (1, e - s));
+                  out.clear();
+                  {
+                      const SpinLock::ScopedLockType sl (bufLock);
+                      out.copyFrom (0, 0, cap, 0, s, e - s);
+                      out.copyFrom (1, 0, cap, 1, s, e - s);
+                  }
+                  const int n = e - s;
+                  const int fd = jmin (n / 2, (int) (pFade->load() * 0.001 * sampleRate));
+                  for (int i = 0; i < fd; ++i)
+                  {
+                      const float g = (float) i / (float) fd;
+                      for (int ch = 0; ch < 2; ++ch)
+                      {
+                          out.setSample (ch, i, out.getSample (ch, i) * g);
+                          out.setSample (ch, n - 1 - i, out.getSample (ch, n - 1 - i) * g);
+                      }
+                  }
+                  return out;
+              }
+
+              bool writeWav (const AudioBuffer<float>& b, const File& f) const
+              {
+                  f.deleteFile();
+                  std::unique_ptr<FileOutputStream> fos (f.createOutputStream());
+                  if (fos == nullptr) return false;
+                  WavAudioFormat wav;
+                  std::unique_ptr<AudioFormatWriter> w (wav.createWriterFor (fos.get(), sampleRate, 2u, 24, StringPairArray(), 0));
+                  if (w == nullptr) return false;
+                  fos.release();
+                  return w->writeFromAudioSampleBuffer (b, 0, b.getNumSamples());
+              }
+
+              File makeSliceFile (int k) const
+              {
+                  if (k < 0 || k >= (int) pads.size()) return {};
+                  const auto& sl = slices[(size_t) pads[(size_t) k]];
+                  auto dir = File::getSpecialLocation (File::tempDirectory).getChildFile ("VocalCleaver");
+                  dir.createDirectory();
+                  auto f = dir.getChildFile ("chop_" + String (k + 1).paddedLeft ('0', 2) + ".wav");
+                  return writeWav (extract (sl.start, sl.end), f) ? f : File();
+              }
+
+              static File exportRoot()
+              {
+                  auto d = File::getSpecialLocation (File::userDesktopDirectory);
+                  return d.isDirectory() ? d : File::getSpecialLocation (File::userDocumentsDirectory);
+              }
+
+              String exportAll()
+              {
+                  if (pads.empty()) return "Nothing to export yet - record something first";
+                  auto dir = exportRoot().getNonexistentChildFile ("VocalCleaver_chops", "", false);
+                  if (! dir.createDirectory().wasOk()) return "Could not create the export folder";
+                  int count = 0;
+                  for (size_t k = 0; k < pads.size(); ++k)
+                  {
+                      const auto& sl = slices[(size_t) pads[k]];
+                      if (writeWav (extract (sl.start, sl.end), dir.getChildFile ("chop_" + String ((int) k + 1).paddedLeft ('0', 2) + ".wav"))) ++count;
+                  }
+                  dir.revealToUser();
+                  return "Exported " + String (count) + " chops to " + dir.getFileName() + " (Desktop)";
+              }
+
+              String exportLoop()
+              {
+                  if (pads.empty()) return "Nothing to export yet - record something first";
+                  std::vector<int> order = pads;
+                  if (pShuffle->load() > 0.5f)
+                  {
+                      Random r;
+                      for (int i = (int) order.size() - 1; i > 0; --i) std::swap (order[(size_t) i], order[(size_t) r.nextInt (i + 1)]);
+                  }
+                  int total = 0;
+                  for (int k : order) total += slices[(size_t) k].end - slices[(size_t) k].start;
+                  AudioBuffer<float> out (2, total);
+                  int pos = 0;
+                  for (int k : order)
+                  {
+                      const auto& sl = slices[(size_t) k];
+                      auto b = extract (sl.start, sl.end);
+                      for (int ch = 0; ch < 2; ++ch) out.copyFrom (ch, pos, b, ch, 0, b.getNumSamples());
+                      pos += b.getNumSamples();
+                  }
+                  auto f = exportRoot().getNonexistentChildFile ("VocalCleaver_loop", ".wav");
+                  const bool ok = writeWav (out, f);
+                  if (ok) f.revealToUser();
+                  return ok ? "Saved loop to Desktop: " + f.getFileName() : String ("Could not write the loop file");
+              }
+
+              //==========================================================================
+              void computePeaks (int w, int viewLen, std::vector<float>& mn, std::vector<float>& mx) const
+              {
+                  mn.assign ((size_t) w, 0.0f);
+                  mx.assign ((size_t) w, 0.0f);
+                  const SpinLock::ScopedLockType sl (bufLock);
+                  const int len = recLength();
+                  if (len <= 0 || cap.getNumChannels() < 2) return;
+                  const float* a = cap.getReadPointer (0);
+                  const float* b = cap.getReadPointer (1);
+                  for (int x = 0; x < w; ++x)
+                  {
+                      const int s0 = (int) ((int64) x * viewLen / w);
+                      const int s1 = jmin ((int) ((int64) (x + 1) * viewLen / w), len);
+                      if (s0 >= len) break;
+                      const int step = jmax (1, (s1 - s0) / 48);
+                      float lo = 0.0f, hi = 0.0f;
+                      for (int j = s0; j < s1; j += step)
+                      {
+                          const float v = 0.5f * (a[j] + b[j]);
+                          lo = jmin (lo, v); hi = jmax (hi, v);
+                      }
+                      mn[(size_t) x] = lo; mx[(size_t) x] = hi;
+                  }
+              }
+
+              AudioProcessorValueTreeState apvts;
+              std::atomic<bool> recording { false }, needClear { false }, needChop { false }, audPlaying { false };
+              std::atomic<int> recPos { 0 }, audStart { 0 }, audEnd { 0 }, audReq { 0 }, audCur { 0 };
+
+          private:
+              std::atomic<float> *pMode, *pSens, *pMinLen, *pFloor, *pFade, *pDry, *pAud, *pGrid, *pArm, *pShuffle;
+              AudioBuffer<float> cap;
+              mutable SpinLock bufLock;
+              double sampleRate = 44100.0;
+              bool wasPlaying = false, audActive = false;
+              int lastAudReq = 0, audPos = 0, audStartL = 0, audEndL = 0;
+
+              std::vector<int> cuts, pads;
+              std::vector<Slice> slices;
+
+              JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (CleaverProcessor)
+          };
+
+          //==============================================================================
+          namespace col
+          {
+              const Colour bgTop (0xff23262a), bgBot (0xff0b0c0e), steelHi (0xffe6ebef), steel (0xff9ea8b0),
+                           steelLo (0xff5a636b), steelDk (0xff2f353a), blood (0xffc0262e), bloodDk (0xff72111a),
+                           amber (0xffffcf6a), woodHi (0xffc99358), woodLo (0xff946530), ink (0xff2a180c);
+          }
+
+          static void drawCleaver (Graphics& g, Rectangle<float> r, bool flip, float angle)
+          {
+              Graphics::ScopedSaveState ss (g);
+              const auto c = r.getCentre();
+              g.addTransform (AffineTransform::scale (flip ? -1.0f : 1.0f, 1.0f, c.x, c.y).rotated (angle, c.x, c.y));
+              const float w = r.getWidth(), h = r.getHeight(), x = r.getX(), y = r.getY();
+
+              Path blade;
+              blade.addRoundedRectangle (x, y, w * 0.68f, h, 4.0f);
+              g.setGradientFill (ColourGradient (col::steelHi, x, y, col::steelLo, x, y + h, false));
+              g.fillPath (blade);
+              g.setColour (col::steelDk);
+              g.strokePath (blade, PathStrokeType (1.5f));
+              g.setColour (Colours::white.withAlpha (0.55f));
+              g.fillRect (x + 2.0f, y + h - 4.0f, w * 0.68f - 4.0f, 2.0f);
+              g.setColour (col::steelDk);
+              g.fillEllipse (x + w * 0.1f, y + h * 0.2f, h * 0.2f, h * 0.2f);
+
+              auto handle = Rectangle<float> (x + w * 0.66f, y + h * 0.3f, w * 0.34f, h * 0.4f);
+              g.setGradientFill (ColourGradient (Colour (0xff6b3f1d), handle.getX(), handle.getY(), Colour (0xff2e1809), handle.getX(), handle.getBottom(), false));
+              g.fillRoundedRectangle (handle, 4.0f);
+              g.setColour (col::steel);
+              for (int i = 0; i < 3; ++i)
+                  g.fillEllipse (handle.getX() + handle.getWidth() * (0.2f + 0.3f * (float) i) - 2.0f, handle.getCentreY() - 2.0f, 4.0f, 4.0f);
+          }
+
+          class CleaverLAF : public LookAndFeel_V4
+          {
+          public:
+              CleaverLAF()
+              {
+                  setColour (Slider::textBoxTextColourId, col::steelHi);
+                  setColour (Slider::textBoxOutlineColourId, Colours::transparentBlack);
+                  setColour (Slider::textBoxBackgroundColourId, Colours::transparentBlack);
+                  setColour (ComboBox::backgroundColourId, col::steelDk);
+                  setColour (ComboBox::textColourId, col::steelHi);
+                  setColour (ComboBox::outlineColourId, col::steel);
+                  setColour (ComboBox::arrowColourId, col::amber);
+                  setColour (PopupMenu::backgroundColourId, col::steelDk);
+                  setColour (PopupMenu::textColourId, col::steelHi);
+                  setColour (PopupMenu::highlightedBackgroundColourId, col::blood);
+                  setColour (TextButton::textColourOffId, Colour (0xff14171a));
+                  setColour (TextButton::textColourOnId, Colours::white);
+                  setColour (ToggleButton::textColourId, col::steelHi);
+              }
+
+              void drawRotarySlider (Graphics& g, int x, int y, int w, int h, float pos, float startA, float endA, Slider&) override
+              {
+                  auto r = Rectangle<float> ((float) x, (float) y, (float) w, (float) h).reduced (4.0f);
+                  const float d = jmin (r.getWidth(), r.getHeight());
+                  const auto c = r.getCentre();
+                  const float a = startA + pos * (endA - startA);
+
+                  Path track;
+                  track.addCentredArc (c.x, c.y, d * 0.5f - 2.0f, d * 0.5f - 2.0f, 0.0f, startA, endA, true);
+                  g.setColour (Colours::black.withAlpha (0.6f));
+                  g.strokePath (track, PathStrokeType (3.5f));
+                  Path val;
+                  val.addCentredArc (c.x, c.y, d * 0.5f - 2.0f, d * 0.5f - 2.0f, 0.0f, startA, a, true);
+                  g.setColour (col::blood);
+                  g.strokePath (val, PathStrokeType (3.5f));
+
+                  auto body = Rectangle<float> (d, d).withCentre (c).reduced (d * 0.14f);
+                  g.setGradientFill (ColourGradient (col::steelHi, c.x - d * 0.2f, c.y - d * 0.25f, col::steelLo, c.x + d * 0.3f, c.y + d * 0.35f, true));
+                  g.fillEllipse (body);
+                  g.setColour (Colours::black.withAlpha (0.7f));
+                  g.drawEllipse (body, 1.5f);
+                  for (int i = 0; i < 28; ++i)
+                  {
+                      const float t = (float) i * MathConstants<float>::twoPi / 28.0f;
+                      const float rr = body.getWidth() * 0.5f;
+                      g.setColour (Colours::black.withAlpha (0.18f));
+                      g.drawLine (c.x + std::sin (t) * rr * 0.9f, c.y - std::cos (t) * rr * 0.9f, c.x + std::sin (t) * rr, c.y - std::cos (t) * rr, 1.0f);
+                  }
+                  Path p;
+                  p.addRoundedRectangle (-2.2f, -body.getHeight() * 0.47f, 4.4f, body.getHeight() * 0.32f, 1.5f);
+                  g.setColour (col::blood);
+                  g.fillPath (p, AffineTransform::rotation (a).translated (c.x, c.y));
+              }
+
+              void drawButtonBackground (Graphics& g, Button& b, const Colour&, bool highlighted, bool down) override
+              {
+                  auto r = b.getLocalBounds().toFloat().reduced (1.0f);
+                  const bool on = b.getToggleState();
+                  const bool red = (bool) b.getProperties()["blood"];
+                  Colour top = red ? Colour (0xffe0434a) : (on ? col::amber : col::steelHi);
+                  Colour bot = red ? col::bloodDk : (on ? Colour (0xffc98a1e) : col::steelLo);
+                  if (highlighted) { top = top.brighter (0.15f); bot = bot.brighter (0.1f); }
+                  if (down) { top = top.darker (0.25f); bot = bot.darker (0.25f); }
+                  g.setGradientFill (ColourGradient (top, 0.0f, r.getY(), bot, 0.0f, r.getBottom(), false));
+                  g.fillRoundedRectangle (r, 5.0f);
+                  g.setColour (Colours::black.withAlpha (0.7f));
+                  g.drawRoundedRectangle (r, 5.0f, 1.5f);
+                  g.setColour (Colours::black.withAlpha (0.45f));
+                  g.fillEllipse (r.getX() + 5.0f, r.getCentreY() - 2.0f, 4.0f, 4.0f);
+                  g.fillEllipse (r.getRight() - 9.0f, r.getCentreY() - 2.0f, 4.0f, 4.0f);
+              }
+
+              void drawToggleButton (Graphics& g, ToggleButton& b, bool highlighted, bool) override
+              {
+                  auto r = b.getLocalBounds().toFloat().reduced (1.0f);
+                  g.setColour (highlighted ? Colour (0xff30353a) : Colour (0xff25292d));
+                  g.fillRoundedRectangle (r, 5.0f);
+                  g.setColour (col::steel);
+                  g.drawRoundedRectangle (r, 5.0f, 1.5f);
+                  const bool on = b.getToggleState();
+                  auto lamp = Rectangle<float> (r.getX() + 8.0f, r.getCentreY() - 6.0f, 12.0f, 12.0f);
+                  if (on) { g.setColour (col::amber.withAlpha (0.3f)); g.fillEllipse (lamp.expanded (4.0f)); }
+                  g.setColour (on ? col::amber : Colour (0xff111315));
+                  g.fillEllipse (lamp);
+                  g.setColour (col::steel);
+                  g.drawEllipse (lamp, 1.2f);
+                  g.setColour (col::steelHi);
+                  g.setFont (Font (FontOptions (13.0f, Font::bold)));
+                  g.drawText (b.getButtonText(), r.withTrimmedLeft (26.0f), Justification::centredLeft);
+              }
+          };
+
+          //==============================================================================
+          class BoardComponent : public Component
+          {
+          public:
+              explicit BoardComponent (CleaverProcessor& p) : proc (p) { setMouseCursor (MouseCursor::CrosshairCursor); }
+
+              void resized() override
+              {
+                  boardImg = Image (Image::ARGB, jmax (1, getWidth()), jmax (1, getHeight()), true);
+                  Graphics g (boardImg);
+                  const auto b = getLocalBounds().toFloat();
+                  g.setGradientFill (ColourGradient (col::woodHi, 0.0f, 0.0f, col::woodLo, 0.0f, b.getBottom(), false));
+                  g.fillRoundedRectangle (b, 10.0f);
+                  Random r (11);
+                  for (int i = 0; i < 70; ++i)
+                  {
+                      const float y0 = r.nextFloat() * b.getHeight();
+                      const float amp = 1.0f + r.nextFloat() * 4.0f, ph = r.nextFloat() * 6.0f, fq = 0.004f + r.nextFloat() * 0.01f;
+                      Path gr;
+                      gr.startNewSubPath (0.0f, y0);
+                      for (float x = 8.0f; x <= b.getWidth(); x += 8.0f) gr.lineTo (x, y0 + std::sin (x * fq + ph) * amp);
+                      g.setColour (Colour (0xff5a3512).withAlpha (0.05f + r.nextFloat() * 0.12f));
+                      g.strokePath (gr, PathStrokeType (0.8f + r.nextFloat() * 1.2f));
+                  }
+                  for (int i = 0; i < 3; ++i)
+                  {
+                      const float kx = 80.0f + r.nextFloat() * (b.getWidth() - 160.0f), ky = 20.0f + r.nextFloat() * (b.getHeight() - 40.0f);
+                      for (int k = 4; k > 0; --k)
+                      {
+                          g.setColour (Colour (0xff4a2a0e).withAlpha (0.07f));
+                          g.drawEllipse (kx - (float) k * 5.0f, ky - (float) k * 2.5f, (float) k * 10.0f, (float) k * 5.0f, 1.0f);
+                      }
+                  }
+                  g.setColour (Colour (0xff3a2008).withAlpha (0.8f));
+                  g.drawRoundedRectangle (b.reduced (6.0f), 8.0f, 2.5f);
+                  g.setColour (Colours::white.withAlpha (0.08f));
+                  g.drawRoundedRectangle (b.reduced (8.0f), 7.0f, 1.0f);
+                  g.setColour (Colours::black.withAlpha (0.6f));
+                  g.drawRoundedRectangle (b, 10.0f, 2.0f);
+                  dirty = true;
+              }
+
+              void tick()
+              {
+                  for (auto& s : slashes) s.life -= 0.07f;
+                  slashes.erase (std::remove_if (slashes.begin(), slashes.end(), [] (const Slash& s) { return s.life <= 0.0f; }), slashes.end());
+                  pulse += 0.2f;
+                  repaint();
+              }
+
+              void invalidatePeaks() { dirty = true; }
+
+              void paint (Graphics& g) override
+              {
+                  const int W = getWidth(), H = getHeight();
+                  g.drawImageAt (boardImg, 0, 0);
+                  const int len = proc.recLength();
+                  const bool rec = proc.recording.load();
+
+                  if (len < 2048 && ! rec)
+                  {
+                      g.setColour (col::ink.withAlpha (0.85f));
+                      g.setFont (Font (FontOptions ("Georgia", 22.0f, Font::bold)));
+                      g.drawText ("Hit REC and play your vocal - then watch it get chopped", 0, H / 2 - 24, W, 30, Justification::centred);
+                      g.setFont (Font (FontOptions (13.0f)));
+                      g.drawText ("Or turn on  Rec On Play  and just press play in FL Studio.", 0, H / 2 + 8, W, 20, Justification::centred);
+                      drawSlashes (g, H);
+                      return;
+                  }
+
+                  const int viewLen = proc.viewLength();
+                  const uint32 now = Time::getMillisecondCounter();
+                  if (dirty || cachedW != W || cachedLen != len || (rec && now - lastPeakMs > 80))
+                  {
+                      proc.computePeaks (W, viewLen, pmin, pmax);
+                      cachedW = W; cachedLen = len; dirty = false; lastPeakMs = now;
+                  }
+
+                  auto toX = [&] (int s) { return (float) ((double) s * W / (double) viewLen); };
+                  const auto& slices = proc.getSlices();
+                  const bool aud = proc.audPlaying.load();
+                  const int as = proc.audStart.load(), ae = proc.audEnd.load();
+
+                  int shown = 0;
+                  for (size_t i = 0; i < slices.size(); ++i)
+                  {
+                      const auto& s = slices[i];
+                      const float x0 = toX (s.start), x1 = toX (s.end);
+                      if (s.empty) g.setColour (Colours::black.withAlpha (0.22f));
+                      else g.setColour ((shown++ % 2 ? Colours::white : Colours::black).withAlpha (0.07f));
+                      g.fillRect (x0, 0.0f, x1 - x0, (float) H);
+                      if (aud && s.start == as && s.end == ae)
+                      {
+                          g.setColour (col::amber.withAlpha (0.28f));
+                          g.fillRect (x0, 0.0f, x1 - x0, (float) H);
+                      }
+                  }
+
+                  const float mid = (float) H * 0.5f, amp = (float) H * 0.42f;
+                  g.setColour (col::ink.withAlpha (0.92f));
+                  for (int x = 0; x < W && x < (int) pmax.size(); ++x)
+                  {
+                      const float top = mid - pmax[(size_t) x] * amp;
+                      float bot = mid - pmin[(size_t) x] * amp;
+                      if (bot - top < 1.0f) bot = top + 1.0f;
+                      g.drawVerticalLine (x, top, bot);
+                  }
+
+                  const auto& cuts = proc.getCuts();
+                  for (size_t i = 1; i + 1 < cuts.size(); ++i)
+                  {
+                      const float x = toX (cuts[i]);
+                      g.setColour (Colours::black.withAlpha (0.5f));
+                      g.fillRect (x + 1.0f, 0.0f, 2.0f, (float) H);
+                      g.setColour (col::steelHi);
+                      g.fillRect (x - 1.0f, 0.0f, 2.0f, (float) H);
+                      Path tip;
+                      tip.addTriangle (x - 8.0f, 0.0f, x + 8.0f, 0.0f, x, 18.0f);
+                      g.setGradientFill (ColourGradient (col::steelHi, x - 8.0f, 0.0f, col::steelLo, x + 8.0f, 14.0f, false));
+                      g.fillPath (tip);
+                      g.setColour (col::steelDk);
+                      g.strokePath (tip, PathStrokeType (1.0f));
+                  }
+
+                  g.setFont (Font (FontOptions (11.0f, Font::bold)));
+                  g.setColour (col::ink);
+                  int num = 0;
+                  for (auto& s : slices)
+                  {
+                      if (s.empty) continue;
+                      ++num;
+                      const float x0 = toX (s.start);
+                      g.drawText (String (num), (int) x0 + 5, H - 20, 30, 16, Justification::centredLeft);
+                  }
+
+                  if (hoverX >= 0 && ! rec)
+                  {
+                      g.setColour (col::amber.withAlpha (0.8f));
+                      g.drawVerticalLine (hoverX, 0.0f, (float) H);
+                      Path tip;
+                      tip.addTriangle ((float) hoverX - 6.0f, 0.0f, (float) hoverX + 6.0f, 0.0f, (float) hoverX, 12.0f);
+                      g.fillPath (tip);
+                  }
+
+                  if (rec)
+                  {
+                      const float px = toX (len);
+                      g.setColour (col::blood);
+                      g.drawVerticalLine ((int) px, 0.0f, (float) H);
+                      g.setColour (col::blood.withAlpha (0.6f + 0.4f * std::sin (pulse)));
+                      g.fillEllipse (18.0f, 14.0f, 14.0f, 14.0f);
+                      const int secs = (int) ((double) len / proc.getSampleRate2());
+                      g.setColour (col::ink);
+                      g.setFont (Font (FontOptions ("Georgia", 16.0f, Font::bold)));
+                      g.drawText ("REC  " + String (secs / 60).paddedLeft ('0', 2) + ":" + String (secs % 60).paddedLeft ('0', 2), 38, 10, 140, 22, Justification::centredLeft);
+                  }
+                  drawSlashes (g, H);
+              }
+
+              void mouseMove (const MouseEvent& e) override { hoverX = e.x; }
+              void mouseExit (const MouseEvent&) override { hoverX = -1; }
+
+              void mouseDown (const MouseEvent& e) override
+              {
+                  if (proc.recording.load() || proc.recLength() < 2048) return;
+                  const int W = getWidth(), viewLen = proc.viewLength();
+                  const auto& cuts = proc.getCuts();
+                  int near = -1; float bd = 7.0f;
+                  for (size_t i = 1; i + 1 < cuts.size(); ++i)
+                  {
+                      const float d = std::abs ((float) ((double) cuts[i] * W / viewLen) - (float) e.x);
+                      if (d < bd) { bd = d; near = (int) i; }
+                  }
+                  if (e.mods.isPopupMenu()) { if (near >= 0) { proc.removeCut (near); addSlash ((float) e.x); } return; }
+                  if (e.mods.isShiftDown()) { proc.auditionAt (sampleAt (e.x)); return; }
+                  if (near >= 0) dragIdx = near;
+                  else
+                  {
+                      dragIdx = proc.addCut (sampleAt (e.x));
+                      if (dragIdx >= 0) addSlash ((float) e.x);
+                  }
+              }
+
+              void mouseDrag (const MouseEvent& e) override
+              {
+                  hoverX = e.x;
+                  if (dragIdx >= 0) dragIdx = proc.moveCut (dragIdx, sampleAt (e.x));
+              }
+
+              void mouseUp (const MouseEvent&) override { dragIdx = -1; }
+
+              void addSlash (float x) { slashes.push_back ({ x, 1.0f }); }
+
+          private:
+              struct Slash { float x, life; };
+
+              int sampleAt (int x) const
+              {
+                  return (int) jlimit (0.0, (double) proc.recLength(), (double) x * proc.viewLength() / (double) jmax (1, getWidth()));
+              }
+
+              void drawSlashes (Graphics& g, int H)
+              {
+                  for (auto& s : slashes)
+                  {
+                      const float l = s.life;
+                      g.setColour (Colours::white.withAlpha (l * 0.85f));
+                      g.drawLine (s.x - 60.0f * (1.0f - l) - 20.0f, 0.0f, s.x + 60.0f * (1.0f - l) + 20.0f, (float) H, 1.0f + 4.0f * l);
+                      g.setColour (col::amber.withAlpha (l * 0.6f));
+                      for (int i = 0; i < 6; ++i)
+                      {
+                          const float t = (float) i / 5.0f;
+                          g.fillEllipse (s.x - 30.0f + 60.0f * t + std::sin ((float) i * 2.3f) * 14.0f * (1.0f - l),
+                                         (float) H * t + 8.0f * (1.0f - l) * (float) (i % 3), 3.0f, 3.0f);
+                      }
+                  }
+              }
+
+              CleaverProcessor& proc;
+              Image boardImg;
+              std::vector<float> pmin, pmax;
+              std::vector<Slash> slashes;
+              int cachedW = -1, cachedLen = -1, hoverX = -1, dragIdx = -1;
+              uint32 lastPeakMs = 0;
+              bool dirty = true;
+              float pulse = 0.0f;
+          };
+
+          //==============================================================================
+          class PadsComponent : public Component
+          {
+          public:
+              explicit PadsComponent (CleaverProcessor& p) : proc (p) {}
+
+              int page = 0;
+
+              int numPages() const { return jmax (1, ((int) proc.getPads().size() + 15) / 16); }
+
+              void paint (Graphics& g) override
+              {
+                  const auto& pads = proc.getPads();
+                  const auto& slices = proc.getSlices();
+                  const bool aud = proc.audPlaying.load();
+                  const int as = proc.audStart.load(), ae = proc.audEnd.load();
+                  for (int i = 0; i < 16; ++i)
+                  {
+                      const auto r = padRect (i).reduced (1.0f);
+                      const int k = page * 16 + i;
+                      if (k >= (int) pads.size())
+                      {
+                          g.setColour (Colour (0xff17191c));
+                          g.fillRoundedRectangle (r, 5.0f);
+                          g.setColour (Colour (0xff2a2e32));
+                          g.drawRoundedRectangle (r, 5.0f, 1.0f);
+                          continue;
+                      }
+                      const auto& s = slices[(size_t) pads[(size_t) k]];
+                      const bool playing = aud && s.start == as && s.end == ae;
+                      g.setGradientFill (ColourGradient (playing ? col::amber : col::steelHi, 0.0f, r.getY(),
+                                                         playing ? Colour (0xffc98a1e) : col::steelLo, 0.0f, r.getBottom(), false));
+                      g.fillRoundedRectangle (r, 5.0f);
+                      g.setColour (Colours::black.withAlpha (0.7f));
+                      g.drawRoundedRectangle (r, 5.0f, 1.5f);
+                      g.setColour (Colour (0xff14171a));
+                      g.setFont (Font (FontOptions (15.0f, Font::bold)));
+                      g.drawText (String (k + 1).paddedLeft ('0', 2), r.withTrimmedLeft (10.0f), Justification::centredLeft);
+                      g.setFont (Font (FontOptions (12.0f)));
+                      g.drawText (String ((double) (s.end - s.start) / proc.getSampleRate2(), 2) + " s", r.withTrimmedRight (8.0f), Justification::centredRight);
+                  }
+              }
+
+              void mouseDown (const MouseEvent& e) override
+              {
+                  downK = hit (e.getPosition());
+                  dragged = false;
+                  if (downK >= 0) proc.auditionPad (downK);
+              }
+
+              void mouseDrag (const MouseEvent& e) override
+              {
+                  if (downK < 0 || dragged || e.getDistanceFromDragStart() < 10) return;
+                  dragged = true;
+                  const File f = proc.makeSliceFile (downK);
+                  if (f.existsAsFile())
+                      DragAndDropContainer::performExternalDragDropOfFiles (StringArray (f.getFullPathName()), false, this, nullptr);
+              }
+
+          private:
+              Rectangle<float> padRect (int i) const
+              {
+                  const float w = (float) getWidth() / 8.0f, h = (float) getHeight() / 2.0f;
+                  return { (float) (i % 8) * w, (float) (i / 8) * h, w, h };
+              }
+
+              int hit (Point<int> p) const
+              {
+                  for (int i = 0; i < 16; ++i)
+                      if (padRect (i).contains (p.toFloat()))
+                      {
+                          const int k = page * 16 + i;
+                          return k < (int) proc.getPads().size() ? k : -1;
+                      }
+                  return -1;
+              }
+
+              CleaverProcessor& proc;
+              int downK = -1;
+              bool dragged = false;
+          };
+
+          //==============================================================================
+          class CleaverEditor : public AudioProcessorEditor, private Timer
+          {
+          public:
+              explicit CleaverEditor (CleaverProcessor& p) : AudioProcessorEditor (&p), proc (p), board (p), pads (p)
+              {
+                  setLookAndFeel (&laf);
+                  setSize (900, 660);
+                  addAndMakeVisible (board);
+                  addAndMakeVisible (pads);
+
+                  const char* ids[6] = { "sens", "minlen", "floor", "fade", "dry", "audlvl" };
+                  const char* suffix[6] = { "", " ms", " dB", " ms", "", "" };
+                  for (int i = 0; i < 6; ++i)
+                  {
+                      auto& s = knobs[i];
+                      s.setSliderStyle (Slider::RotaryHorizontalVerticalDrag);
+                      s.setRotaryParameters (MathConstants<float>::pi * 1.2f, MathConstants<float>::pi * 2.8f, true);
+                      s.setTextBoxStyle (Slider::TextBoxBelow, false, 74, 16);
+                      s.setTextValueSuffix (suffix[i]);
+                      s.setNumDecimalPlacesToDisplay (i == 0 || i >= 4 ? 2 : 0);
+                      addAndMakeVisible (s);
+                      knobAtt[i] = std::make_unique<AudioProcessorValueTreeState::SliderAttachment> (proc.apvts, ids[i], s);
+                  }
+
+                  const char* modeNames[3] = { "TRANSIENT  -  hits & syllables", "SILENCE  -  between phrases", "GRID  -  even slices" };
+                  for (int i = 0; i < 3; ++i)
+                  {
+                      auto& b = modeBtn[i];
+                      b.setButtonText (modeNames[i]);
+                      b.setRadioGroupId (7);
+                      b.setClickingTogglesState (true);
+                      addAndMakeVisible (b);
+                      b.onClick = [this, i]
+                      {
+                          if (auto* prm = proc.apvts.getParameter ("mode"))
+                          {
+                              prm->beginChangeGesture();
+                              prm->setValueNotifyingHost (prm->convertTo0to1 ((float) i));
+                              prm->endChangeGesture();
+                          }
+                      };
+                  }
+
+                  gridBox.addItemList (StringArray { "4 slices", "8 slices", "16 slices", "32 slices", "64 slices" }, 1);
+                  addAndMakeVisible (gridBox);
+                  gridAtt = std::make_unique<AudioProcessorValueTreeState::ComboBoxAttachment> (proc.apvts, "grid", gridBox);
+
+                  tArm.setButtonText ("Rec On Play");
+                  tShuffle.setButtonText ("Shuffle Loop");
+                  addAndMakeVisible (tArm);
+                  addAndMakeVisible (tShuffle);
+                  armAtt = std::make_unique<AudioProcessorValueTreeState::ButtonAttachment> (proc.apvts, "arm", tArm);
+                  shuffleAtt = std::make_unique<AudioProcessorValueTreeState::ButtonAttachment> (proc.apvts, "shuffle", tShuffle);
+
+                  recBtn.getProperties().set ("blood", true);
+                  recBtn.setColour (TextButton::textColourOffId, Colours::white);
+                  recBtn.setButtonText ("REC");
+                  recBtn.onClick = [this] { if (proc.recording.load()) proc.endRecord(); else proc.beginRecord(); };
+                  clearBtn.setButtonText ("CLEAR");
+                  clearBtn.onClick = [this] { proc.clearAll(); board.invalidatePeaks(); pads.page = 0; };
+                  chopBtn.setButtonText ("RE-CHOP");
+                  chopBtn.onClick = [this] { if (! proc.recording.load()) { proc.autoChop(); board.invalidatePeaks(); } };
+                  expBtn.setButtonText ("EXPORT CHOPS");
+                  expBtn.onClick = [this] { setStatus (proc.exportAll()); };
+                  loopBtn.setButtonText ("EXPORT LOOP");
+                  loopBtn.onClick = [this] { setStatus (proc.exportLoop()); };
+                  prevBtn.setButtonText ("<");
+                  nextBtn.setButtonText (">");
+                  prevBtn.onClick = [this] { pads.page = jmax (0, pads.page - 1); };
+                  nextBtn.onClick = [this] { pads.page = jmin (pads.numPages() - 1, pads.page + 1); };
+                  for (auto* b : { &recBtn, &clearBtn, &chopBtn, &expBtn, &loopBtn, &prevBtn, &nextBtn }) addAndMakeVisible (*b);
+
+                  snapshot = currentSnapshot();
+                  startTimerHz (30);
+              }
+
+              ~CleaverEditor() override { stopTimer(); setLookAndFeel (nullptr); }
+
+              void resized() override
+              {
+                  board.setBounds (32, 96, 836, 196);
+                  recBtn.setBounds (20, 316, 96, 34);
+                  clearBtn.setBounds (122, 316, 90, 34);
+                  chopBtn.setBounds (218, 316, 110, 34);
+                  tArm.setBounds (338, 316, 140, 34);
+                  tShuffle.setBounds (484, 316, 140, 34);
+                  expBtn.setBounds (636, 316, 130, 34);
+                  loopBtn.setBounds (772, 316, 108, 34);
+
+                  for (int i = 0; i < 3; ++i) modeBtn[i].setBounds (36, 392 + i * 36, 268, 30);
+                  gridBox.setBounds (36, 500, 140, 24);
+                  for (int i = 0; i < 6; ++i) knobs[i].setBounds (356 + i * 86, 398, 84, 118);
+
+                  pads.setBounds (30, 568, 840, 68);
+                  prevBtn.setBounds (808, 538, 28, 20);
+                  nextBtn.setBounds (842, 538, 28, 20);
+              }
+
+              void paint (Graphics& g) override
+              {
+                  const float W = (float) getWidth(), H = (float) getHeight();
+                  g.setGradientFill (ColourGradient (col::bgTop, 0.0f, 0.0f, col::bgBot, 0.0f, H, false));
+                  g.fillAll();
+                  Random rr (5);
+                  for (int x = 0; x < getWidth(); x += 2)
+                  {
+                      g.setColour (Colours::white.withAlpha (rr.nextFloat() * 0.025f));
+                      g.drawVerticalLine (x, 0.0f, H);
+                  }
+                  g.setColour (col::steel);
+                  g.drawRoundedRectangle (Rectangle<float> (0, 0, W, H).reduced (5.0f), 10.0f, 2.0f);
+                  g.setColour (col::blood);
+                  g.drawRoundedRectangle (Rectangle<float> (0, 0, W, H).reduced (10.0f), 8.0f, 1.0f);
+
+                  drawCleaver (g, { 40.0f, 14.0f, 120.0f, 44.0f }, false, -0.25f);
+                  drawCleaver (g, { W - 160.0f, 14.0f, 120.0f, 44.0f }, true, 0.25f);
+                  g.setColour (col::steelHi);
+                  g.setFont (Font (FontOptions ("Impact", 38.0f, Font::plain)));
+                  g.drawText ("VOCAL CLEAVER", 0, 10, getWidth(), 44, Justification::centred);
+                  g.setColour (col::blood.brighter (0.2f));
+                  g.setFont (Font (FontOptions ("Georgia", 13.0f, Font::italic)));
+                  g.drawText ("record  -  slice  -  sample", 0, 54, getWidth(), 18, Justification::centred);
+
+                  panel (g, { 20, 76, 860, 228 }, "THE CHOPPING BOARD   -   click to cut   -   right-click a cut to remove   -   drag a cut to move   -   shift+click to hear a slice");
+                  panel (g, { 20, 366, 316, 168 }, "CHOP STYLE");
+                  panel (g, { 346, 366, 534, 168 }, "BLADE SETTINGS");
+                  panel (g, { 20, 542, 860, 100 }, "THE CUTS   -   click to hear   -   drag onto FL Studio's playlist or channel rack");
+                  pageText = "page " + String (pads.page + 1) + "/" + String (pads.numPages());
+                  g.setColour (col::steelHi);
+                  g.setFont (Font (FontOptions (11.0f)));
+                  g.drawText (pageText, 730, 538, 74, 20, Justification::centredRight);
+
+                  const char* names[6] = { "SENSITIVITY", "MIN LENGTH", "SILENCE GATE", "FADE", "DRY", "SLICE VOL" };
+                  g.setFont (Font (FontOptions (11.0f, Font::bold)));
+                  for (int i = 0; i < 6; ++i) g.drawText (names[i], 356 + i * 86, 382, 84, 16, Justification::centred);
+                  g.setColour (col::steel);
+                  g.drawText ("Grid size (Grid style)", 184, 500, 140, 24, Justification::centredLeft);
+
+                  const bool showStatus = Time::getMillisecondCounter() < statusUntil;
+                  g.setColour (col::amber);
+                  g.setFont (Font (FontOptions (13.0f, Font::bold)));
+                  g.drawText (showStatus ? status : String ("Slices: " + String ((int) proc.getPads().size())), 20, 640, 860, 16, Justification::centred);
+              }
+
+          private:
+              CleaverProcessor& proc;
+              CleaverLAF laf;
+              BoardComponent board;
+              PadsComponent pads;
+              Slider knobs[6];
+              std::unique_ptr<AudioProcessorValueTreeState::SliderAttachment> knobAtt[6];
+              TextButton modeBtn[3], recBtn, clearBtn, chopBtn, expBtn, loopBtn, prevBtn, nextBtn;
+              ToggleButton tArm, tShuffle;
+              std::unique_ptr<AudioProcessorValueTreeState::ButtonAttachment> armAtt, shuffleAtt;
+              ComboBox gridBox;
+              std::unique_ptr<AudioProcessorValueTreeState::ComboBoxAttachment> gridAtt;
+              String status, pageText;
+              uint32 statusUntil = 0;
+              float snapshot = 0.0f;
+              bool wasRec = false;
+
+              void setStatus (const String& s) { status = s; statusUntil = Time::getMillisecondCounter() + 7000; }
+
+              float currentSnapshot() const
+              {
+                  float s = 0.0f;
+                  for (auto* id : { "mode", "sens", "minlen", "floor", "grid" })
+                      s = s * 1.37f + *proc.apvts.getRawParameterValue (id);
+                  return s;
+              }
+
+              void timerCallback() override
+              {
+                  if (proc.needClear.exchange (false)) { proc.clearCuts(); board.invalidatePeaks(); pads.page = 0; }
+                  if (proc.needChop.exchange (false)) { proc.autoChop(); board.invalidatePeaks(); }
+
+                  const float snap = currentSnapshot();
+                  if (snap != snapshot)
+                  {
+                      snapshot = snap;
+                      if (! proc.recording.load() && proc.recLength() > 2048) { proc.autoChop(); board.invalidatePeaks(); }
+                  }
+
+                  const int cur = jlimit (0, 2, (int) *proc.apvts.getRawParameterValue ("mode"));
+                  for (int i = 0; i < 3; ++i) modeBtn[i].setToggleState (i == cur, dontSendNotification);
+                  gridBox.setEnabled (cur == 2);
+
+                  const bool rec = proc.recording.load();
+                  if (rec != wasRec) { recBtn.setButtonText (rec ? "STOP" : "REC"); wasRec = rec; }
+                  pads.page = jlimit (0, pads.numPages() - 1, pads.page);
+
+                  board.tick();
+                  pads.repaint();
+                  repaint (0, 530, getWidth(), 130);
+              }
+
+              static void panel (Graphics& g, Rectangle<int> r, const String& title)
+              {
+                  auto f = r.toFloat();
+                  g.setGradientFill (ColourGradient (Colour (0xff2e3338), 0.0f, f.getY(), Colour (0xff181b1e), 0.0f, f.getBottom(), false));
+                  g.fillRoundedRectangle (f, 9.0f);
+                  g.setColour (col::steelLo);
+                  g.drawRoundedRectangle (f, 9.0f, 1.5f);
+                  g.setColour (col::steel);
+                  g.setFont (Font (FontOptions (11.0f, Font::bold)));
+                  g.drawText (title, r.getX() + 14, r.getY() + 5, r.getWidth() - 20, 16, Justification::centredLeft);
+              }
+
+              JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (CleaverEditor)
+          };
+
+          AudioProcessorEditor* CleaverProcessor::createEditor() { return new CleaverEditor (*this); }
+
+          AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new CleaverProcessor(); }
+          EOF
+
+      - name: Configure
+        run: cmake -S VocalCleaver -B VocalCleaver/build -A x64
+
+      - name: Build
+        run: cmake --build VocalCleaver/build --config Release --parallel
+
+      - name: Upload plugin
+        uses: actions/upload-artifact@v4
+        with:
+          name: VocalCleaver-VST3-Windows
+          path: VocalCleaver/build/VocalCleaver_artefacts/Release/VST3
+          if-no-files-found: error
