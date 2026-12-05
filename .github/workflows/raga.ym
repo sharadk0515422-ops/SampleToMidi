@@ -1,0 +1,1419 @@
+name: Build Raga Forge VST3
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Create project files
+        shell: bash
+        run: |
+          mkdir -p Source
+          cat > CMakeLists.txt << 'RF_EOF'
+          cmake_minimum_required(VERSION 3.22)
+          project(RagaForge VERSION 1.0.0)
+          include(FetchContent)
+          FetchContent_Declare(JUCE
+          GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
+          GIT_TAG 8.0.4
+          GIT_SHALLOW TRUE)
+          FetchContent_MakeAvailable(JUCE)
+          juce_add_plugin(RagaForge
+          COMPANY_NAME "MyStudio"
+          PLUGIN_MANUFACTURER_CODE Mstd
+          PLUGIN_CODE Rgfg
+          FORMATS VST3
+          PRODUCT_NAME "Raga Forge"
+          IS_SYNTH TRUE
+          NEEDS_MIDI_INPUT TRUE
+          NEEDS_MIDI_OUTPUT FALSE
+          IS_MIDI_EFFECT FALSE
+          COPY_PLUGIN_AFTER_BUILD FALSE)
+          target_sources(RagaForge PRIVATE
+          Source/RagaEngine.h
+          Source/PluginProcessor.cpp
+          Source/PluginProcessor.h
+          Source/PluginEditor.cpp
+          Source/PluginEditor.h)
+          target_compile_definitions(RagaForge PUBLIC
+          JUCE_WEB_BROWSER=0
+          JUCE_USE_CURL=0
+          JUCE_VST3_CAN_REPLACE_VST2=0)
+          target_link_libraries(RagaForge
+          PRIVATE juce::juce_audio_utils
+          juce::juce_dsp
+          PUBLIC juce::juce_recommended_config_flags
+          juce::juce_recommended_lto_flags
+          juce::juce_recommended_warning_flags)
+          RF_EOF
+          cat > Source/RagaEngine.h << 'RF_EOF'
+          #pragma once
+          #include <vector>
+          #include <array>
+          #include <cmath>
+          #include <algorithm>
+          #include <cstdint>
+          namespace raga
+          {
+          static constexpr int   kSteps = 64;                 // 4 bars of 16th notes
+          static constexpr float kPi = 3.14159265f, kTwoPi = 6.28318531f;
+          inline float midiToHz (float m) { return 440.0f * std::exp2 ((m - 69.0f) / 12.0f); }
+          inline const int* scaleIntervals (int idx)
+          {
+          static const int s[5][7] = {
+          { 0, 1, 4, 5, 7, 8, 11 },    // Bhairav (double harmonic)
+          { 0, 1, 4, 5, 7, 8, 10 },    // Phrygian dominant
+          { 0, 2, 3, 5, 7, 8, 11 },    // Harmonic minor
+          { 0, 2, 3, 5, 7, 8, 10 },    // Natural minor
+          { 0, 2, 4, 5, 7, 9, 11 }     // Major
+          };
+          return s[std::max (0, std::min (4, idx))];
+          }
+          struct Rng
+          {
+          uint32_t s;
+          explicit Rng (uint32_t seed) : s (seed * 2654435761u + 12345u) { if (s == 0) s = 1; }
+          uint32_t next() { s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; }
+          float f()      { return (float) (next() >> 8) * (1.0f / 16777216.0f); }
+          int   i (int n) { return (int) (next() % (uint32_t) n); }
+          bool  p (float prob) { return f() < prob; }
+          };
+          struct Noise
+          {
+          uint32_t s = 22222u;
+          float next() { s = s * 1664525u + 1013904223u; return (float) (int32_t) (s >> 8) * (1.0f / 8388608.0f) - 1.0f; }
+          };
+          struct NoteEv { int step; int midi; float vel; float len; float from; };
+          struct Pattern
+          {
+          float kick[kSteps], clap[kSteps], hatC[kSteps], hatO[kSteps];
+          int   dhol[kSteps], tabla[kSteps];
+          std::vector<NoteEv> bass, pluck, lead;
+          void generate (int root, int scaleIdx, float energy, int seed)
+          {
+          for (int i = 0; i < kSteps; ++i) { kick[i] = clap[i] = hatC[i] = hatO[i] = 0.0f; dhol[i] = tabla[i] = 0; }
+          bass.clear(); pluck.clear(); lead.clear();
+          Rng r ((uint32_t) (seed * 7919 + root * 131 + scaleIdx * 17 + 1));
+          const int* sc = scaleIntervals (scaleIdx);
+          for (int bar = 0; bar < 4; ++bar)
+          {
+          const int b = bar * 16;
+          for (int beat = 0; beat < 4; ++beat) { kick[b + beat * 4] = 1.0f; hatO[b + beat * 4 + 2] = 0.55f; }
+          clap[b + 4] = 0.9f; clap[b + 12] = 0.9f;
+          for (int s = 1; s < 16; s += 2)
+          if (r.p (0.25f + 0.55f * energy)) hatC[b + s] = 0.25f + 0.2f * r.f();
+          if (r.p (0.20f + 0.45f * energy)) kick[b + 14] = 0.6f;
+          }
+          for (int s = 56; s < 64; s += 2) clap[s] = std::max (clap[s], 0.35f + 0.08f * (float) (s - 56));
+          static const int T[4][16] = {
+          { 1,0,0,2, 0,0,1,0, 2,0,0,2, 0,2,1,0 },
+          { 1,0,2,0, 1,0,2,0, 1,0,2,0, 1,2,2,0 },
+          { 1,0,0,1, 0,0,2,0, 0,1,0,0, 2,0,2,2 },
+          { 1,0,2,2, 0,0,1,0, 0,2,0,1, 0,2,0,2 } };
+          const int tA = r.i (4), tB = r.i (4);
+          for (int bar = 0; bar < 4; ++bar)
+          for (int s = 0; s < 16; ++s)
+          {
+          int v = T[bar < 2 ? tA : tB][s];
+          if (v == 2 && ! r.p (0.55f + 0.45f * energy)) v = 0;
+          dhol[bar * 16 + s] = v;
+          }
+          for (int s = 56; s < 64; ++s) if (r.p (0.5f + 0.3f * energy)) dhol[s] = 2;
+          for (int s = 0; s < kSteps; ++s)
+          if ((s % 4) != 0 && dhol[s] == 0 && r.p (0.08f + 0.25f * energy)) tabla[s] = 1 + r.i (3);
+          const int bassMidi = 28 + ((root - 4 + 12) % 12);
+          for (int bar = 0; bar < 4; ++bar)
+          for (int k = 0; k < 4; ++k)
+          {
+          int note = bassMidi;
+          if ((bar % 2) == 1 && k == 3 && r.p (0.5f)) note = bassMidi + sc[4] - 12 + 12;
+          bass.push_back ({ bar * 16 + k * 4 + 2, note, 0.9f, 2.5f, 0.0f });
+          if (r.p (0.30f * energy)) bass.push_back ({ bar * 16 + k * 4 + 3, bassMidi, 0.6f, 0.8f, 0.0f });
+          }
+          struct P { int s, deg; float vel, from; };
+          std::vector<P> phrase;
+          const int base = 57 + root;
+          int deg = 0;
+          for (int s = 0; s < 32; ++s)
+          {
+          float prob = (s % 2 == 0) ? 0.50f + 0.35f * energy : 0.08f + 0.28f * energy;
+          if (s == 0) prob = 1.0f;
+          if (! r.p (prob)) continue;
+          if (s == 0) deg = r.p (0.65f) ? 0 : 4;
+          else        deg = std::max (0, std::min (10, deg + r.i (6) - 2));
+          if (s >= 28) deg = r.p (0.5f) ? 0 : 4;
+          float from = 0.0f;
+          if (s > 0 && r.p (0.22f)) from = (float) (r.p (0.5f) ? -2 : -1);
+          phrase.push_back ({ s, deg, 0.6f + 0.35f * r.f(), from });
+          }
+          auto degMidi = [&] (int d) { return base + sc[d % 7] + 12 * (d / 7); };
+          for (const auto& e : phrase)
+          pluck.push_back ({ e.s, degMidi (e.deg), e.vel, 1.0f, e.from });
+          for (const auto& e : phrase)
+          {
+          if (e.s != 0 && r.p (0.15f)) continue;
+          int d = e.deg;
+          if (e.s != 0 && r.p (0.30f)) d = std::max (0, std::min (10, d + (r.p (0.5f) ? 1 : -1)));
+          pluck.push_back ({ e.s + 32, degMidi (d), e.vel, 1.0f, e.from });
+          }
+          const int leadBase = base + 12;
+          int prev = -1;
+          for (int bar = 0; bar < 4; ++bar)
+          {
+          const int second = r.p (0.5f) ? 6 : 8;
+          for (int k = 0; k < 2; ++k)
+          {
+          if (k == 1 && energy < 0.35f && (bar % 2) == 1) continue;
+          const int d = r.i (8);
+          const int midi = leadBase + sc[d % 7] + 12 * (d / 7);
+          const float len = (k == 0 ? 6.0f : 7.0f) + (float) r.i (3);
+          float from = 0.0f;
+          if (prev >= 0) from = (float) std::max (-7, std::min (7, prev - midi));
+          lead.push_back ({ bar * 16 + (k == 0 ? 0 : second), midi, 0.8f, len, from });
+          prev = midi;
+          }
+          }
+          }
+          };
+          struct Ctx
+          {
+          float sr = 44100.0f, dt = 1.0f / 44100.0f;
+          float aHat = 0.5f, aClapHi = 0.5f, aClapLo = 0.1f, aDhol = 0.3f;
+          float glide60 = 0.0004f, glide40 = 0.0006f, glide25 = 0.001f;
+          float atk3 = 0.01f, atk60 = 0.0004f, rel150 = 0.00015f, slow800 = 0.00003f;
+          };
+          struct Kick
+          {
+          bool on = false; float t = 0, ph = 0, vel = 1;
+          void trigger (float v) { on = true; t = 0; ph = 0; vel = v; }
+          float next (const Ctx& c)
+          {
+          if (! on) return 0.0f;
+          ph += (44.0f + 140.0f * std::exp (-t * 38.0f)) * c.dt;
+          if (ph > 1.0f) ph -= 1.0f;
+          float s = std::sin (kTwoPi * ph) * std::exp (-t * 7.5f) + 0.35f * std::exp (-t * 400.0f);
+          t += c.dt;
+          if (t > 0.6f) on = false;
+          return std::tanh (s * 1.9f) * vel;
+          }
+          };
+          struct Clap
+          {
+          bool on = false; float t = 0, vel = 1, lp1 = 0, lp2 = 0; Noise n;
+          void trigger (float v) { on = true; t = 0; vel = v; }
+          float next (const Ctx& c)
+          {
+          if (! on) return 0.0f;
+          const float x = n.next();
+          lp1 += c.aClapHi * (x - lp1);
+          lp2 += c.aClapLo * (x - lp2);
+          const float env = (t < 0.036f) ? std::exp (-std::fmod (t, 0.012f) * 350.0f)
+          : 0.8f * std::exp (-(t - 0.036f) * 20.0f);
+          t += c.dt;
+          if (t > 0.5f) on = false;
+          return (lp1 - lp2) * 2.2f * env * vel;
+          }
+          };
+          struct Hat
+          {
+          bool on = false; float t = 0, vel = 1, lp = 0, decay = 60.0f; Noise n;
+          void trigger (float v, float d) { on = true; t = 0; vel = v; decay = d; }
+          float next (const Ctx& c)
+          {
+          if (! on) return 0.0f;
+          const float x = n.next();
+          lp += c.aHat * (x - lp);
+          const float env = std::exp (-t * decay);
+          t += c.dt;
+          if (env < 0.002f) on = false;
+          return (x - lp) * env * vel;
+          }
+          };
+          struct DholBass
+          {
+          bool on = false; float t = 0, ph = 0, ph2 = 0, vel = 1, lp = 0; Noise n;
+          void trigger (float v) { on = true; t = 0; ph = ph2 = 0; vel = v; }
+          float next (const Ctx& c)
+          {
+          if (! on) return 0.0f;
+          const float f = 62.0f + 70.0f * std::exp (-t * 28.0f);
+          ph += f * c.dt;  ph2 += f * 2.13f * c.dt;
+          lp += 0.08f * (n.next() - lp);
+          float s = std::sin (kTwoPi * ph) * std::exp (-t * 7.0f)
+          + 0.18f * std::sin (kTwoPi * ph2) * std::exp (-t * 20.0f)
+          + 0.5f * lp * std::exp (-t * 120.0f);
+          t += c.dt;
+          if (t > 0.7f) on = false;
+          return std::tanh (s * 1.5f) * vel;
+          }
+          };
+          struct DholStick
+          {
+          bool on = false; float t = 0, ph = 0, vel = 1, lp = 0; Noise n;
+          void trigger (float v) { on = true; t = 0; ph = 0; vel = v; }
+          float next (const Ctx& c)
+          {
+          if (! on) return 0.0f;
+          const float x = n.next();
+          lp += c.aDhol * (x - lp);
+          ph += 520.0f * c.dt;
+          const float s = (x - lp) * std::exp (-t * 90.0f) + 0.5f * std::sin (kTwoPi * ph) * std::exp (-t * 35.0f);
+          t += c.dt;
+          if (t > 0.25f) on = false;
+          return s * vel * 0.8f;
+          }
+          };
+          struct Tabla
+          {
+          bool on = false; int kind = 1; float t = 0, ph = 0, ph2 = 0, vel = 1;
+          void trigger (int k, float v) { on = true; kind = k; t = 0; ph = ph2 = 0; vel = v; }
+          float next (const Ctx& c)
+          {
+          if (! on) return 0.0f;
+          float f, decay, h;
+          if (kind == 2)      { f = 85.0f + 45.0f * (1.0f - std::exp (-t * 20.0f)); decay = 10.0f; h = 1.5f; }   // ge (bayan)
+          else if (kind == 1) { f = 340.0f; decay = 18.0f; h = 2.3f; }                                            // na
+          else                { f = 480.0f; decay = 28.0f; h = 1.5f; }                                            // tin
+          ph += f * c.dt; ph2 += f * h * c.dt;
+          const float s = (std::sin (kTwoPi * ph) + 0.35f * std::sin (kTwoPi * ph2)) * std::exp (-t * decay)
+          + 0.3f * std::exp (-t * 300.0f);
+          t += c.dt;
+          if (t > 0.5f) on = false;
+          return std::tanh (s * 1.3f) * vel * 0.8f;
+          }
+          };
+          struct Bass
+          {
+          bool on = false, gate = false; float ph = 0, freq = 40, target = 40, env = 0, fe = 0, lp1 = 0, lp2 = 0, vel = 1;
+          int left = 0;
+          void trigger (float f, float v, int lenSamples)
+          {
+          target = f; if (! on) freq = f;
+          on = true; gate = true; left = lenSamples; vel = v; fe = 1.0f;
+          }
+          float next (const Ctx& c)
+          {
+          if (! on) return 0.0f;
+          freq += (target - freq) * c.glide25;
+          ph += freq * c.dt; if (ph >= 1.0f) ph -= 1.0f;
+          const float x = 0.55f * (2.0f * ph - 1.0f) + 0.9f * std::sin (kTwoPi * ph);
+          fe *= 1.0f - 6.0f * c.dt;
+          const float a = (0.035f + 0.14f * fe) * (44100.0f / c.sr);
+          lp1 += a * (x - lp1);
+          lp2 += a * (lp1 - lp2);
+          env += ((gate ? 1.0f : 0.0f) - env) * (gate ? c.atk3 : c.glide25);
+          if (--left <= 0) gate = false;
+          if (! gate && env < 1.0e-4f) on = false;
+          return std::tanh (lp2 * 1.8f) * 0.8f * env * vel;
+          }
+          };
+          struct Pluck
+          {
+          std::vector<float> buf; int mask = 0, w = 0, excLeft = 0;
+          bool on = false; float freq = 220, target = 220, vel = 1, prevY = 0, env = 0, t = 0; Noise n; float excLp = 0;
+          void init (int size) { buf.assign ((size_t) size, 0.0f); mask = size - 1; }
+          void trigger (float f0, float f1, float v, const Ctx& c)
+          {
+          std::fill (buf.begin(), buf.end(), 0.0f);
+          w = 0; freq = f0; target = f1; vel = v; on = true; t = 0; prevY = 0; env = 1; excLp = 0;
+          excLeft = (int) (c.sr / f1);
+          }
+          float next (const Ctx& c)
+          {
+          if (! on) return 0.0f;
+          freq += (target - freq) * c.glide60;
+          const float D = std::max (4.0f, c.sr / freq - 0.5f);
+          const int di = (int) D; const float fr = D - (float) di;
+          const int i0 = w - di;
+          const float y = buf[(size_t) (i0 & mask)] * (1.0f - fr) + buf[(size_t) ((i0 - 1) & mask)] * fr;
+          const float f = 0.5f * (y + prevY); prevY = y;
+          const float g = std::exp (-6.9078f / (freq * 1.5f));
+          float in = 0.0f;
+          if (excLeft > 0) { excLp += 0.6f * (n.next() - excLp); in = excLp * vel; --excLeft; }
+          buf[(size_t) (w & mask)] = f * g + in * 0.9f;
+          ++w;
+          t += c.dt;
+          env = std::max (std::abs (y), env * 0.9997f);
+          if ((t > 0.15f && env < 1.0e-4f) || t > 5.0f) on = false;
+          return std::tanh (y * 2.8f) * 0.55f;
+          }
+          };
+          struct Flute
+          {
+          bool on = false, gate = false; float ph = 0, freq = 440, target = 440, env = 0, vib = 0, t = 0, vel = 1, nlp = 0; int left = 0; Noise n;
+          void trigger (float f1, float semiFrom, float v, int lenSamples)
+          {
+          target = f1;
+          freq = (semiFrom != 0.0f && on) ? f1 * std::exp2 (semiFrom / 12.0f) : f1;
+          if (! on) { t = 0; env = 0; }
+          on = true; gate = true; left = lenSamples; vel = v;
+          }
+          float next (const Ctx& c)
+          {
+          if (! on) return 0.0f;
+          freq += (target - freq) * c.glide40;
+          vib = std::sin (kTwoPi * 5.3f * t) * std::min (1.0f, t * 3.0f) * 0.2f;
+          const float f = freq * std::exp2 (vib / 12.0f);
+          ph += f * c.dt; if (ph >= 1.0f) ph -= 1.0f;
+          const float tone = std::sin (kTwoPi * ph) + 0.28f * std::sin (kTwoPi * ph * 2.0f) + 0.10f * std::sin (kTwoPi * ph * 3.0f);
+          nlp += 0.25f * (n.next() - nlp);
+          const float breath = (n.next() - nlp) * 0.06f;
+          env += ((gate ? 1.0f : 0.0f) - env) * (gate ? c.atk60 : c.rel150);
+          t += c.dt;
+          if (--left <= 0) gate = false;
+          if (! gate && env < 1.0e-4f) on = false;
+          return (tone * 0.5f + breath) * env * vel;
+          }
+          };
+          struct Drone
+          {
+          float ph[6] {}, lp1 = 0, lp2 = 0, env = 0, lfo = 0, freqs[3] { 110.0f, 165.0f, 220.0f };
+          void setRoot (int root)
+          {
+          const float f = midiToHz ((float) (48 + root));
+          freqs[0] = f; freqs[1] = f * 1.4983f; freqs[2] = f * 2.0f;
+          }
+          float next (const Ctx& c, bool gate)
+          {
+          env += ((gate ? 1.0f : 0.0f) - env) * c.slow800;
+          if (env < 1.0e-5f && ! gate) return 0.0f;
+          lfo += 0.18f * c.dt; if (lfo > 1.0f) lfo -= 1.0f;
+          float s = 0.0f;
+          for (int k = 0; k < 3; ++k)
+          for (int d = 0; d < 2; ++d)
+          {
+          float& p = ph[k * 2 + d];
+          p += freqs[k] * (d == 0 ? 0.997f : 1.003f) * c.dt;
+          if (p >= 1.0f) p -= 1.0f;
+          s += 2.0f * p - 1.0f;
+          }
+          s *= 1.0f / 6.0f;
+          const float a = (0.04f + 0.02f * std::sin (kTwoPi * lfo)) * (44100.0f / c.sr);
+          lp1 += a * (s - lp1);
+          lp2 += a * (lp1 - lp2);
+          return lp2 * env;
+          }
+          };
+          class RagaEngine
+          {
+          public:
+          enum { LDrums, LDhol, LBass, LSitar, LFlute, LDrone, kLayers };
+          void prepare (double sampleRate)
+          {
+          sr = sampleRate;
+          ctx.sr = (float) sr; ctx.dt = 1.0f / (float) sr;
+          ctx.aHat = 1.0f - std::exp (-kTwoPi * 7000.0f / (float) sr);
+          ctx.aClapHi = 1.0f - std::exp (-kTwoPi * 4500.0f / (float) sr);
+          ctx.aClapLo = 1.0f - std::exp (-kTwoPi * 900.0f / (float) sr);
+          ctx.aDhol = 1.0f - std::exp (-kTwoPi * 3000.0f / (float) sr);
+          ctx.glide60 = 1.0f - std::exp (-1.0f / (0.060f * (float) sr));
+          ctx.glide40 = 1.0f - std::exp (-1.0f / (0.040f * (float) sr));
+          ctx.glide25 = 1.0f - std::exp (-1.0f / (0.025f * (float) sr));
+          ctx.atk3 = 1.0f - std::exp (-1.0f / (0.003f * (float) sr));
+          ctx.atk60 = 1.0f - std::exp (-1.0f / (0.060f * (float) sr));
+          ctx.rel150 = 1.0f - std::exp (-1.0f / (0.150f * (float) sr));
+          ctx.slow800 = 1.0f - std::exp (-1.0f / (0.800f * (float) sr));
+          int size = 1; while (size < (int) (sr / 80.0) + 16) size <<= 1;
+          for (auto& p : plucks) p.init (size);
+          kickDecay = std::exp (-1.0f / (0.12f * (float) sr));
+          reset();
+          }
+          void reset()
+          {
+          pos = 0.0; curStep = -1; kickEnv = 0.0f; hasHost = false;
+          for (auto& v : kicks) v.on = false;
+          for (auto& v : claps) v.on = false;
+          for (auto& v : hatsC) v.on = false;
+          for (auto& v : hatsO) v.on = false;
+          for (auto& v : dholB) v.on = false;
+          for (auto& v : dholS) v.on = false;
+          for (auto& v : tabs) v.on = false;
+          for (auto& v : plucks) v.on = false;
+          bass.on = false; flute.on = false;
+          for (float& l : layerPeak) l = 0.0f;
+          }
+          void setMusic (int rootIn, int scaleIn, float energyIn, int seedIn)
+          {
+          if (haveMusic && rootIn == root && scaleIn == scaleIdx && seedIn == seed && std::abs (energyIn - energy) < 0.004f) return;
+          root = rootIn; scaleIdx = scaleIn; energy = energyIn; seed = seedIn; haveMusic = true;
+          pattern.generate (root, scaleIdx, energy, seed);
+          drone.setRoot (root);
+          }
+          void setLayers (bool drums, bool dhol, bool bassL, bool sitar, bool fluteL, bool droneL)
+          {
+          layerOn[LDrums] = drums; layerOn[LDhol] = dhol; layerOn[LBass] = bassL;
+          layerOn[LSitar] = sitar; layerOn[LFlute] = fluteL; layerOn[LDrone] = droneL;
+          }
+          void setTempo (double b) { bpm = std::max (30.0, std::min (300.0, b)); }
+          void setPlaying (bool p)
+          {
+          if (p && ! playing) { pos = 0.0; curStep = -1; }
+          playing = p;
+          }
+          void syncPosition (double stepPos)
+          {
+          double err = stepPos - pos;
+          while (err > 32.0) err -= 64.0;
+          while (err < -32.0) err += 64.0;
+          if (std::abs (err) > 0.08)
+          {
+          pos = stepPos;
+          if (pos >= kSteps) pos -= kSteps;
+          if (pos < 0.0) pos += kSteps;
+          }
+          }
+          float getStepPos() const { return (float) pos; }
+          float getLayerPeak (int i) const { return layerPeak[i]; }
+          const Pattern& getPattern() const { return pattern; }
+          void process (float* L, float* R, float* sL, float* sR, int n)
+          {
+          const double stepSamples = sr * 60.0 / bpm / 4.0;
+          const double inc = 1.0 / stepSamples;
+          float peak[kLayers] = { 0, 0, 0, 0, 0, 0 };
+          for (int i = 0; i < n; ++i)
+          {
+          if (playing)
+          {
+          pos += inc;
+          if (pos >= kSteps) pos -= kSteps;
+          const int st = (int) pos;
+          if (st != curStep) { curStep = st; triggerStep (st, stepSamples); }
+          }
+          float l = 0, r = 0, ssl = 0, ssr = 0;
+          kickEnv *= kickDecay;
+          const float duckB = 1.0f - 0.65f * kickEnv, duckD = 1.0f - 0.5f * kickEnv, duckF = 1.0f - 0.2f * kickEnv;
+          float k = 0, cl = 0, hc = 0, ho = 0;
+          for (auto& v : kicks)  k  += v.next (ctx);
+          for (auto& v : claps)  cl += v.next (ctx);
+          for (auto& v : hatsC)  hc += v.next (ctx);
+          for (auto& v : hatsO)  ho += v.next (ctx);
+          const float dr = (k * 0.9f + cl * 0.55f + hc * 0.22f + ho * 0.2f) * 0.6f;
+          l += dr + 0.04f * hc; r += dr - 0.04f * hc;
+          ssl += cl * 0.22f; ssr += cl * 0.22f;
+          peak[LDrums] = std::max (peak[LDrums], std::abs (dr));
+          float dh = 0, tb = 0;
+          for (auto& v : dholB) dh += v.next (ctx) * 0.42f;
+          for (auto& v : dholS) dh += v.next (ctx) * 0.32f;
+          for (auto& v : tabs)  tb += v.next (ctx) * 0.32f;
+          l += dh * 0.9f + tb * 0.5f; r += dh * 0.9f + tb * 1.1f;
+          ssl += (dh + tb) * 0.12f; ssr += (dh + tb) * 0.12f;
+          peak[LDhol] = std::max (peak[LDhol], std::abs (dh) + std::abs (tb));
+          const float b = bass.next (ctx) * 0.55f * duckB;
+          l += b; r += b;
+          peak[LBass] = std::max (peak[LBass], std::abs (b));
+          float pl = 0;
+          for (auto& v : plucks) pl += v.next (ctx);
+          pl *= 1.4f * duckF;
+          l += pl * 0.8f; r += pl * 0.6f;
+          ssl += pl * 0.45f; ssr += pl * 0.45f;
+          peak[LSitar] = std::max (peak[LSitar], std::abs (pl));
+          const float fl = flute.next (ctx) * 0.85f * duckF;
+          l += fl * 0.6f; r += fl * 0.8f;
+          ssl += fl * 0.65f; ssr += fl * 0.65f;
+          peak[LFlute] = std::max (peak[LFlute], std::abs (fl));
+          const float dn = drone.next (ctx, playing && layerOn[LDrone]) * 0.5f * duckD;
+          l += dn; r += dn;
+          ssl += dn * 0.8f; ssr += dn * 0.8f;
+          peak[LDrone] = std::max (peak[LDrone], std::abs (dn));
+          L[i] = l * 0.62f; R[i] = r * 0.62f; sL[i] = ssl * 0.62f; sR[i] = ssr * 0.62f;
+          }
+          for (int i = 0; i < kLayers; ++i) layerPeak[i] = std::max (peak[i], layerPeak[i] * 0.9f);
+          }
+          private:
+          void triggerStep (int s, double stepSamples)
+          {
+          const Pattern& p = pattern;
+          if (layerOn[LDrums])
+          {
+          if (p.kick[s] > 0.0f) { kicks[kickIdx++ % 2].trigger (p.kick[s]); kickEnv = 1.0f; }
+          if (p.clap[s] > 0.0f)  claps[clapIdx++ % 2].trigger (p.clap[s]);
+          if (p.hatC[s] > 0.0f)  hatsC[hcIdx++ % 4].trigger (p.hatC[s], 60.0f);
+          if (p.hatO[s] > 0.0f)  hatsO[hoIdx++ % 3].trigger (p.hatO[s], 9.0f);
+          }
+          if (layerOn[LDhol])
+          {
+          if (p.dhol[s] == 1) dholB[dbIdx++ % 3].trigger (0.9f);
+          if (p.dhol[s] == 2) dholS[dsIdx++ % 4].trigger (0.7f);
+          if (p.tabla[s] > 0) tabs[tbIdx++ % 4].trigger (p.tabla[s], 0.6f);
+          }
+          if (layerOn[LBass])
+          for (const auto& e : p.bass)
+          if (e.step == s) bass.trigger (midiToHz ((float) e.midi), e.vel, (int) (e.len * stepSamples));
+          if (layerOn[LSitar])
+          for (const auto& e : p.pluck)
+          if (e.step == s)
+          {
+          const float f1 = midiToHz ((float) e.midi);
+          const float f0 = e.from != 0.0f ? midiToHz ((float) e.midi + e.from) : f1;
+          plucks[plIdx++ % 6].trigger (f0, f1, e.vel, ctx);
+          }
+          if (layerOn[LFlute])
+          for (const auto& e : p.lead)
+          if (e.step == s) flute.trigger (midiToHz ((float) e.midi), e.from, e.vel, (int) (e.len * stepSamples));
+          }
+          double sr = 44100.0, pos = 0.0, bpm = 128.0;
+          Ctx ctx;
+          Pattern pattern {};
+          int root = 0, scaleIdx = 0, seed = 0, curStep = -1;
+          float energy = 0.5f, kickEnv = 0.0f, kickDecay = 0.999f;
+          bool haveMusic = false, playing = false, hasHost = false;
+          bool layerOn[kLayers] = { true, true, true, true, true, true };
+          float layerPeak[kLayers] {};
+          std::array<Kick, 2> kicks; std::array<Clap, 2> claps; std::array<Hat, 4> hatsC; std::array<Hat, 3> hatsO;
+          std::array<DholBass, 3> dholB; std::array<DholStick, 4> dholS; std::array<Tabla, 4> tabs;
+          std::array<Pluck, 6> plucks; Bass bass; Flute flute; Drone drone;
+          unsigned kickIdx = 0, clapIdx = 0, hcIdx = 0, hoIdx = 0, dbIdx = 0, dsIdx = 0, tbIdx = 0, plIdx = 0;
+          };
+          }
+          RF_EOF
+          cat > Source/PluginProcessor.h << 'RF_EOF'
+          #pragma once
+          #include <juce_audio_processors/juce_audio_processors.h>
+          #include <juce_audio_utils/juce_audio_utils.h>
+          #include <array>
+          #include "RagaEngine.h"
+          class RagaForgeProcessor : public juce::AudioProcessor
+          {
+          public:
+          RagaForgeProcessor();
+          ~RagaForgeProcessor() override = default;
+          void prepareToPlay (double sampleRate, int samplesPerBlock) override;
+          void releaseResources() override {}
+          bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
+          void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+          juce::AudioProcessorEditor* createEditor() override;
+          bool hasEditor() const override { return true; }
+          const juce::String getName() const override { return "Raga Forge"; }
+          bool acceptsMidi() const override { return true; }
+          bool producesMidi() const override { return false; }
+          bool isMidiEffect() const override { return false; }
+          double getTailLengthSeconds() const override { return 3.0; }
+          int getNumPrograms() override { return 1; }
+          int getCurrentProgram() override { return 0; }
+          void setCurrentProgram (int) override {}
+          const juce::String getProgramName (int) override { return {}; }
+          void changeProgramName (int, const juce::String&) override {}
+          void getStateInformation (juce::MemoryBlock& destData) override;
+          void setStateInformation (const void* data, int sizeInBytes) override;
+          juce::String exportLoop();
+          juce::AudioProcessorValueTreeState apvts;
+          static constexpr int kScope = 2048;
+          std::array<std::atomic<float>, kScope> scope;
+          std::atomic<int>   scopeWrite { 0 };
+          std::atomic<float> stepPos { 0.0f };
+          std::atomic<float> bpmShown { 128.0f };
+          std::atomic<bool>  isPlaying { false };
+          std::array<std::atomic<float>, 6> layerLevel;
+          static const char* noteName (int pc);
+          static const char* scaleName (int idx);
+          private:
+          static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
+          raga::RagaEngine engine;
+          juce::Reverb reverb;
+          std::vector<float> sendL, sendR;
+          double currentSampleRate = 44100.0;
+          int heldNotes = 0;
+          JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (RagaForgeProcessor)
+          };
+          RF_EOF
+          cat > Source/PluginProcessor.cpp << 'RF_EOF'
+          #include "PluginProcessor.h"
+          #include "PluginEditor.h"
+          namespace
+          {
+          const char* kNotes[12]  = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
+          const char* kScales[5]  = { "BHAIRAV", "PHRYGIAN DOM.", "HARM. MINOR", "MINOR", "MAJOR" };
+          juce::Reverb::Parameters reverbParams()
+          {
+          juce::Reverb::Parameters p;
+          p.roomSize = 0.82f; p.damping = 0.40f; p.wetLevel = 1.0f; p.dryLevel = 0.0f; p.width = 1.0f; p.freezeMode = 0.0f;
+          return p;
+          }
+          }
+          const char* RagaForgeProcessor::noteName (int pc)    { return kNotes[((pc % 12) + 12) % 12]; }
+          const char* RagaForgeProcessor::scaleName (int idx)  { return kScales[juce::jlimit (0, 4, idx)]; }
+          RagaForgeProcessor::RagaForgeProcessor()
+          : AudioProcessor (BusesProperties().withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
+          apvts (*this, nullptr, "PARAMS", createParameterLayout())
+          {
+          for (auto& s : scope) s.store (0.0f);
+          for (auto& l : layerLevel) l.store (0.0f);
+          }
+          juce::AudioProcessorValueTreeState::ParameterLayout RagaForgeProcessor::createParameterLayout()
+          {
+          using namespace juce;
+          AudioProcessorValueTreeState::ParameterLayout layout;
+          auto percent = [] (float v, int) { return String (juce::roundToInt (v * 100.0f)) + " %"; };
+          layout.add (std::make_unique<AudioParameterInt> (ParameterID { "bpm", 1 }, "BPM", 60, 200, 128));
+          layout.add (std::make_unique<AudioParameterChoice> (ParameterID { "root", 1 }, "Key",
+          StringArray { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" }, 2));
+          layout.add (std::make_unique<AudioParameterChoice> (ParameterID { "scale", 1 }, "Scale",
+          StringArray { "Bhairav", "Phrygian Dominant", "Harmonic Minor", "Minor", "Major" }, 0));
+          layout.add (std::make_unique<AudioParameterFloat> (ParameterID { "energy", 1 }, "Energy",
+          NormalisableRange<float> (0.0f, 1.0f, 0.001f), 0.6f,
+          AudioParameterFloatAttributes().withStringFromValueFunction (percent)));
+          layout.add (std::make_unique<AudioParameterFloat> (ParameterID { "reverb", 1 }, "Reverb",
+          NormalisableRange<float> (0.0f, 1.0f, 0.001f), 0.35f,
+          AudioParameterFloatAttributes().withStringFromValueFunction (percent)));
+          layout.add (std::make_unique<AudioParameterFloat> (ParameterID { "volume", 1 }, "Volume",
+          NormalisableRange<float> (-24.0f, 6.0f, 0.1f), 0.0f,
+          AudioParameterFloatAttributes().withStringFromValueFunction (
+          [] (float v, int) { return String (v, 1) + " dB"; })));
+          layout.add (std::make_unique<AudioParameterInt> (ParameterID { "seed", 1 }, "Variation", 0, 9999, 1337));
+          layout.add (std::make_unique<AudioParameterBool> (ParameterID { "play", 1 }, "Play", false));
+          layout.add (std::make_unique<AudioParameterBool> (ParameterID { "sync", 1 }, "Sync To Host", false));
+          layout.add (std::make_unique<AudioParameterBool> (ParameterID { "l_drums", 1 }, "Drums", true));
+          layout.add (std::make_unique<AudioParameterBool> (ParameterID { "l_dhol", 1 }, "Dhol", true));
+          layout.add (std::make_unique<AudioParameterBool> (ParameterID { "l_bass", 1 }, "Bass", true));
+          layout.add (std::make_unique<AudioParameterBool> (ParameterID { "l_sitar", 1 }, "Sitar", true));
+          layout.add (std::make_unique<AudioParameterBool> (ParameterID { "l_flute", 1 }, "Flute", true));
+          layout.add (std::make_unique<AudioParameterBool> (ParameterID { "l_drone", 1 }, "Drone", true));
+          return layout;
+          }
+          void RagaForgeProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
+          {
+          currentSampleRate = sampleRate;
+          engine.prepare (sampleRate);
+          reverb.setSampleRate (sampleRate);
+          reverb.setParameters (reverbParams());
+          reverb.reset();
+          sendL.assign ((size_t) std::max (samplesPerBlock, 8192), 0.0f);
+          sendR.assign ((size_t) std::max (samplesPerBlock, 8192), 0.0f);
+          heldNotes = 0;
+          }
+          bool RagaForgeProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
+          {
+          return layouts.getMainOutputChannelSet() == juce::AudioChannelSet::stereo();
+          }
+          void RagaForgeProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
+          {
+          juce::ScopedNoDenormals noDenormals;
+          buffer.clear();
+          if (buffer.getNumChannels() < 2) return;
+          const int n = buffer.getNumSamples();
+          if ((int) sendL.size() < n) { sendL.resize ((size_t) n); sendR.resize ((size_t) n); }
+          for (const auto meta : midi)
+          {
+          const auto m = meta.getMessage();
+          if (m.isNoteOn()) ++heldNotes;
+          else if (m.isNoteOff()) heldNotes = std::max (0, heldNotes - 1);
+          else if (m.isAllNotesOff() || m.isAllSoundOff()) heldNotes = 0;
+          }
+          bool hostPlaying = false;
+          juce::Optional<double> hostBpm, hostPpq;
+          if (auto* ph = getPlayHead())
+          if (auto pos = ph->getPosition())
+          {
+          hostPlaying = pos->getIsPlaying();
+          hostBpm = pos->getBpm();
+          hostPpq = pos->getPpqPosition();
+          }
+          const bool sync = *apvts.getRawParameterValue ("sync") > 0.5f;
+          const bool playBtn = *apvts.getRawParameterValue ("play") > 0.5f;
+          const double bpm = (sync && hostBpm.hasValue()) ? *hostBpm : (double) juce::roundToInt ((float) *apvts.getRawParameterValue ("bpm"));
+          const bool playing = (sync ? hostPlaying : playBtn) || heldNotes > 0;
+          engine.setMusic (juce::roundToInt ((float) *apvts.getRawParameterValue ("root")),
+          juce::roundToInt ((float) *apvts.getRawParameterValue ("scale")),
+          *apvts.getRawParameterValue ("energy"),
+          juce::roundToInt ((float) *apvts.getRawParameterValue ("seed")));
+          engine.setLayers (*apvts.getRawParameterValue ("l_drums") > 0.5f, *apvts.getRawParameterValue ("l_dhol") > 0.5f,
+          *apvts.getRawParameterValue ("l_bass") > 0.5f,  *apvts.getRawParameterValue ("l_sitar") > 0.5f,
+          *apvts.getRawParameterValue ("l_flute") > 0.5f, *apvts.getRawParameterValue ("l_drone") > 0.5f);
+          engine.setTempo (bpm);
+          engine.setPlaying (playing);
+          if (sync && hostPlaying && hostPpq.hasValue())
+          engine.syncPosition (std::fmod (*hostPpq * 4.0, (double) raga::kSteps));
+          float* L = buffer.getWritePointer (0);
+          float* R = buffer.getWritePointer (1);
+          engine.process (L, R, sendL.data(), sendR.data(), n);
+          const float revAmt = *apvts.getRawParameterValue ("reverb");
+          reverb.processStereo (sendL.data(), sendR.data(), n);
+          const float gain = juce::Decibels::decibelsToGain ((float) *apvts.getRawParameterValue ("volume"));
+          int w = scopeWrite.load();
+          for (int i = 0; i < n; ++i)
+          {
+          L[i] = std::tanh ((L[i] + sendL[(size_t) i] * revAmt * 1.2f) * gain);
+          R[i] = std::tanh ((R[i] + sendR[(size_t) i] * revAmt * 1.2f) * gain);
+          scope[(size_t) (w & (kScope - 1))].store (0.5f * (L[i] + R[i]), std::memory_order_relaxed);
+          ++w;
+          }
+          scopeWrite.store (w);
+          stepPos.store (engine.getStepPos());
+          bpmShown.store ((float) bpm);
+          isPlaying.store (playing);
+          for (int i = 0; i < 6; ++i) layerLevel[(size_t) i].store (engine.getLayerPeak (i));
+          }
+          juce::String RagaForgeProcessor::exportLoop()
+          {
+          const double sr = currentSampleRate > 0.0 ? currentSampleRate : 44100.0;
+          const int bpm = juce::roundToInt ((float) *apvts.getRawParameterValue ("bpm"));
+          const int root = juce::roundToInt ((float) *apvts.getRawParameterValue ("root"));
+          const int scale = juce::roundToInt ((float) *apvts.getRawParameterValue ("scale"));
+          const int seed = juce::roundToInt ((float) *apvts.getRawParameterValue ("seed"));
+          raga::RagaEngine eng;
+          eng.prepare (sr);
+          eng.setMusic (root, scale, *apvts.getRawParameterValue ("energy"), seed);
+          eng.setLayers (*apvts.getRawParameterValue ("l_drums") > 0.5f, *apvts.getRawParameterValue ("l_dhol") > 0.5f,
+          *apvts.getRawParameterValue ("l_bass") > 0.5f,  *apvts.getRawParameterValue ("l_sitar") > 0.5f,
+          *apvts.getRawParameterValue ("l_flute") > 0.5f, *apvts.getRawParameterValue ("l_drone") > 0.5f);
+          eng.setTempo ((double) bpm);
+          eng.setPlaying (true);
+          const int loopLen = (int) std::round (sr * 60.0 / (double) bpm / 4.0 * (double) raga::kSteps);
+          const int tail = (int) (sr * 3.0);
+          const int total = loopLen + tail;
+          std::vector<float> L ((size_t) total, 0.0f), R ((size_t) total, 0.0f), sl (512), sr2 (512);
+          juce::Reverb rv;
+          rv.setSampleRate (sr);
+          rv.setParameters (reverbParams());
+          const float revAmt = *apvts.getRawParameterValue ("reverb");
+          for (int pos = 0; pos < total; )
+          {
+          if (pos >= loopLen) eng.setPlaying (false);
+          const int limit = pos < loopLen ? loopLen : total;
+          const int n = std::min (512, limit - pos);
+          eng.process (L.data() + pos, R.data() + pos, sl.data(), sr2.data(), n);
+          rv.processStereo (sl.data(), sr2.data(), n);
+          for (int i = 0; i < n; ++i)
+          {
+          L[(size_t) (pos + i)] += sl[(size_t) i] * revAmt * 1.2f;
+          R[(size_t) (pos + i)] += sr2[(size_t) i] * revAmt * 1.2f;
+          }
+          pos += n;
+          }
+          for (int i = 0; i < tail && i < loopLen; ++i)
+          {
+          L[(size_t) i] += L[(size_t) (loopLen + i)];
+          R[(size_t) i] += R[(size_t) (loopLen + i)];
+          }
+          float peak = 1.0e-6f;
+          for (int i = 0; i < loopLen; ++i)
+          {
+          L[(size_t) i] = std::tanh (L[(size_t) i]);
+          R[(size_t) i] = std::tanh (R[(size_t) i]);
+          peak = std::max (peak, std::max (std::abs (L[(size_t) i]), std::abs (R[(size_t) i])));
+          }
+          const float norm = 0.89f / peak;   // about -1 dBFS
+          for (int i = 0; i < loopLen; ++i) { L[(size_t) i] *= norm; R[(size_t) i] *= norm; }
+          auto dir = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("RagaForge");
+          dir.createDirectory();
+          const juce::String name = "RagaForge_" + juce::String (noteName (root)).replace ("#", "sharp") + "_"
+          + juce::String (scaleName (scale)).replace (" ", "").replace (".", "") + "_"
+          + juce::String (bpm) + "bpm_v" + juce::String (seed) + ".wav";
+          auto file = dir.getChildFile (name);
+          file.deleteFile();
+          juce::WavAudioFormat wav;
+          std::unique_ptr<juce::FileOutputStream> stream (file.createOutputStream());
+          if (stream == nullptr)
+          return "Could not write to Documents/RagaForge";
+          std::unique_ptr<juce::AudioFormatWriter> writer (wav.createWriterFor (stream.get(), sr, 2, 24, {}, 0));
+          if (writer == nullptr)
+          return "Could not create the WAV file";
+          stream.release();   // the writer owns the stream now
+          const float* chans[2] = { L.data(), R.data() };
+          writer->writeFromFloatArrays (chans, 2, loopLen);
+          writer.reset();
+          return "Saved: Documents/RagaForge/" + name;
+          }
+          juce::AudioProcessorEditor* RagaForgeProcessor::createEditor()
+          {
+          return new RagaForgeEditor (*this);
+          }
+          void RagaForgeProcessor::getStateInformation (juce::MemoryBlock& destData)
+          {
+          if (auto xml = apvts.copyState().createXml())
+          copyXmlToBinary (*xml, destData);
+          }
+          void RagaForgeProcessor::setStateInformation (const void* data, int sizeInBytes)
+          {
+          if (auto xml = getXmlFromBinary (data, sizeInBytes))
+          if (xml->hasTagName (apvts.state.getType()))
+          apvts.replaceState (juce::ValueTree::fromXml (*xml));
+          }
+          juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
+          {
+          return new RagaForgeProcessor();
+          }
+          RF_EOF
+          cat > Source/PluginEditor.h << 'RF_EOF'
+          #pragma once
+          #include <juce_audio_processors/juce_audio_processors.h>
+          #include <juce_audio_utils/juce_audio_utils.h>
+          #include <juce_dsp/juce_dsp.h>
+          #include <array>
+          #include <memory>
+          #include "PluginProcessor.h"
+          class RagaLookAndFeel : public juce::LookAndFeel_V4
+          {
+          public:
+          void drawRotarySlider (juce::Graphics& g, int x, int y, int width, int height,
+          float sliderPosProportional, float rotaryStartAngle,
+          float rotaryEndAngle, juce::Slider& slider) override;
+          juce::Label* createSliderTextBox (juce::Slider& slider) override;
+          };
+          class RagaForgeEditor : public juce::AudioProcessorEditor, private juce::Timer
+          {
+          public:
+          explicit RagaForgeEditor (RagaForgeProcessor&);
+          ~RagaForgeEditor() override;
+          void paint (juce::Graphics&) override;
+          void resized() override;
+          void mouseDown (const juce::MouseEvent&) override;
+          void mouseDrag (const juce::MouseEvent&) override;
+          void mouseUp (const juce::MouseEvent&) override;
+          void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
+          private:
+          void timerCallback() override;
+          void drawBackground (juce::Graphics&, int w, int h) const;
+          void drawMandala (juce::Graphics&, float low, float mid, float high) const;
+          void drawScreen (juce::Graphics&) const;
+          void drawKeys (juce::Graphics&) const;
+          void drawPills (juce::Graphics&) const;
+          void drawButtons (juce::Graphics&) const;
+          void setChoice (const char* id, int index);
+          void toggleBool (const char* id);
+          void setInt (const char* id, int value);
+          int  getInt (const char* id) const;
+          bool getBool (const char* id) const;
+          RagaForgeProcessor& proc;
+          RagaLookAndFeel look;
+          struct Knob { juce::Slider slider; std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> attachment; };
+          std::array<Knob, 3> knobs;
+          juce::dsp::FFT fft { 10 };
+          std::array<float, 2048> fftData {};
+          std::array<float, 1024> hann {};
+          std::array<float, 32> bands {}, peaks {};
+          juce::Image background, overlay;
+          juce::Random rnd;
+          juce::String toast;
+          float t = 0.0f, toastTime = -100.0f, stepPos = 0.0f, bpmShown = 128.0f;
+          float flash[4] { 0, 0, 0, 0 };
+          bool playing = false, draggingBpm = false;
+          int dragStartY = 0, dragStartBpm = 128;
+          std::array<float, 6> layerLvl {};
+          JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (RagaForgeEditor)
+          };
+          RF_EOF
+          cat > Source/PluginEditor.cpp << 'RF_EOF'
+          #include "PluginEditor.h"
+          namespace
+          {
+          using Col = juce::Colour;
+          constexpr int   kW = 760, kH = 640;
+          constexpr float kTwoPi = juce::MathConstants<float>::twoPi;
+          const Col gold    (0xffffcf5a);
+          const Col goldDim (0xffb8862b);
+          const Col cyan    (0xff46f0ff);
+          const Col magenta (0xffff4fd8);
+          const Col violet  (0xff7a4dff);
+          const juce::Rectangle<float> screenRect (30.0f, 66.0f, 700.0f, 270.0f);
+          const juce::Rectangle<float> bpmRect (318.0f, 126.0f, 200.0f, 60.0f);
+          const juce::Rectangle<float> bpmUp (524.0f, 130.0f, 32.0f, 26.0f);
+          const juce::Rectangle<float> bpmDown (524.0f, 158.0f, 32.0f, 26.0f);
+          juce::Rectangle<float> btnRect (int i)    { return { 386.0f + (float) i * 88.0f, 16.0f, 80.0f, 34.0f }; }
+          juce::Rectangle<float> scalePill (int i)  { return { 40.0f + (float) i * 138.0f, 476.0f, 128.0f, 30.0f }; }
+          juce::Rectangle<float> layerPill (int i)  { return { 40.0f + (float) i * 115.0f, 518.0f, 105.0f, 28.0f }; }
+          const int whiteIdx[12] = { 0, -1, 1, -1, 2, 3, -1, 4, -1, 5, -1, 6 };
+          const int blackBoundary[12] = { -1, 1, -1, 2, -1, -1, 4, -1, 5, -1, 6, -1 };
+          const float keysX0 = 72.0f, keysY = 352.0f, whiteW = 88.0f;
+          bool isBlackKey (int pc) { return blackBoundary[pc] >= 0; }
+          juce::Rectangle<float> keyRect (int pc)
+          {
+          if (isBlackKey (pc))
+          return { keysX0 + (float) blackBoundary[pc] * whiteW - 26.0f, keysY, 52.0f, 70.0f };
+          return { keysX0 + (float) whiteIdx[pc] * whiteW, keysY, whiteW - 2.0f, 112.0f };
+          }
+          juce::Font mono (float size) { return juce::Font (juce::FontOptions (juce::Font::getDefaultMonospacedFontName(), size, juce::Font::bold)); }
+          void glowText (juce::Graphics& g, const juce::String& text, juce::Rectangle<int> r, Col c, juce::Justification j)
+          {
+          g.setColour (c.withAlpha (0.18f));
+          for (int dx = -2; dx <= 2; dx += 2)
+          for (int dy = -2; dy <= 2; dy += 2)
+          g.drawText (text, r.translated (dx, dy), j);
+          g.setColour (c);
+          g.drawText (text, r, j);
+          }
+          }
+          void RagaLookAndFeel::drawRotarySlider (juce::Graphics& g, int x, int y, int width, int height,
+          float pos, float startAngle, float endAngle, juce::Slider&)
+          {
+          auto b = juce::Rectangle<float> ((float) x, (float) y, (float) width, (float) height).reduced (4.0f);
+          const float radius = juce::jmin (b.getWidth(), b.getHeight()) * 0.5f;
+          const auto c = b.getCentre();
+          const float angle = startAngle + pos * (endAngle - startAngle);
+          juce::Path track, val;
+          track.addCentredArc (c.x, c.y, radius, radius, 0.0f, startAngle, endAngle, true);
+          val.addCentredArc (c.x, c.y, radius, radius, 0.0f, startAngle, angle, true);
+          g.setColour (Col (0xff2a2050));
+          g.strokePath (track, juce::PathStrokeType (4.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+          g.setColour (cyan.interpolatedWith (magenta, pos));
+          g.strokePath (val, juce::PathStrokeType (4.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+          const float r = radius - 8.0f;
+          g.setColour (Col (0xff0a0620));
+          g.fillEllipse (c.x - r - 2.0f, c.y - r - 2.0f, (r + 2.0f) * 2.0f, (r + 2.0f) * 2.0f);
+          g.setGradientFill (juce::ColourGradient (Col (0xffffe08a), c.x - r, c.y - r, Col (0xff9a6a1c), c.x + r, c.y + r, false));
+          g.fillEllipse (c.x - r, c.y - r, r * 2.0f, r * 2.0f);
+          g.setColour (Col (0xff5a3a0a));
+          g.drawEllipse (c.x - r, c.y - r, r * 2.0f, r * 2.0f, 1.5f);
+          const juce::Point<float> d (std::sin (angle), -std::cos (angle));
+          g.setColour (Col (0xff1a0f3a));
+          g.drawLine (c.x + d.x * r * 0.25f, c.y + d.y * r * 0.25f, c.x + d.x * r * 0.85f, c.y + d.y * r * 0.85f, 3.5f);
+          }
+          juce::Label* RagaLookAndFeel::createSliderTextBox (juce::Slider& slider)
+          {
+          auto* l = LookAndFeel_V4::createSliderTextBox (slider);
+          l->setFont (mono (14.0f));
+          l->setJustificationType (juce::Justification::centred);
+          return l;
+          }
+          RagaForgeEditor::RagaForgeEditor (RagaForgeProcessor& p)
+          : AudioProcessorEditor (&p), proc (p)
+          {
+          static const char* ids[3] = { "energy", "reverb", "volume" };
+          for (size_t i = 0; i < knobs.size(); ++i)
+          {
+          auto& k = knobs[i];
+          k.slider.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
+          k.slider.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 100, 20);
+          k.slider.setRotaryParameters (juce::MathConstants<float>::pi * 1.25f, juce::MathConstants<float>::pi * 2.75f, true);
+          k.slider.setLookAndFeel (&look);
+          k.slider.setColour (juce::Slider::textBoxTextColourId, cyan);
+          k.slider.setColour (juce::Slider::textBoxBackgroundColourId, Col (0xff0a0620));
+          k.slider.setColour (juce::Slider::textBoxOutlineColourId, Col (0xff3b2f6b));
+          addAndMakeVisible (k.slider);
+          k.attachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (proc.apvts, ids[i], k.slider);
+          if (auto* param = proc.apvts.getParameter (ids[i]))
+          k.slider.setDoubleClickReturnValue (true, param->convertFrom0to1 (param->getDefaultValue()));
+          }
+          for (size_t i = 0; i < hann.size(); ++i)
+          hann[i] = 0.5f - 0.5f * std::cos (kTwoPi * (float) i / (float) (hann.size() - 1));
+          setOpaque (true);
+          setSize (kW, kH);
+          startTimerHz (30);
+          }
+          RagaForgeEditor::~RagaForgeEditor()
+          {
+          stopTimer();
+          for (auto& k : knobs) k.slider.setLookAndFeel (nullptr);
+          }
+          void RagaForgeEditor::setChoice (const char* id, int index)
+          {
+          if (auto* p = dynamic_cast<juce::AudioParameterChoice*> (proc.apvts.getParameter (id)))
+          { p->beginChangeGesture(); *p = index; p->endChangeGesture(); }
+          }
+          void RagaForgeEditor::setInt (const char* id, int value)
+          {
+          if (auto* p = dynamic_cast<juce::AudioParameterInt*> (proc.apvts.getParameter (id)))
+          { p->beginChangeGesture(); *p = juce::jlimit (p->getRange().getStart(), p->getRange().getEnd(), value); p->endChangeGesture(); }
+          }
+          int RagaForgeEditor::getInt (const char* id) const   { return juce::roundToInt ((float) *proc.apvts.getRawParameterValue (id)); }
+          bool RagaForgeEditor::getBool (const char* id) const { return *proc.apvts.getRawParameterValue (id) > 0.5f; }
+          void RagaForgeEditor::toggleBool (const char* id)
+          {
+          if (auto* p = dynamic_cast<juce::AudioParameterBool*> (proc.apvts.getParameter (id)))
+          { p->beginChangeGesture(); *p = ! p->get(); p->endChangeGesture(); }
+          }
+          void RagaForgeEditor::mouseDown (const juce::MouseEvent& e)
+          {
+          const auto pos = e.position;
+          if (btnRect (0).contains (pos)) { toggleBool ("play"); flash[0] = 1.0f; return; }
+          if (btnRect (1).contains (pos)) { setInt ("seed", rnd.nextInt (10000)); flash[1] = 1.0f; return; }
+          if (btnRect (2).contains (pos)) { toast = proc.exportLoop(); toastTime = t; flash[2] = 1.0f; return; }
+          if (btnRect (3).contains (pos)) { toggleBool ("sync"); flash[3] = 1.0f; return; }
+          if (bpmUp.contains (pos))   { setInt ("bpm", getInt ("bpm") + (e.mods.isShiftDown() ? 5 : 1)); return; }
+          if (bpmDown.contains (pos)) { setInt ("bpm", getInt ("bpm") - (e.mods.isShiftDown() ? 5 : 1)); return; }
+          if (bpmRect.contains (pos)) { draggingBpm = true; dragStartY = e.y; dragStartBpm = getInt ("bpm"); return; }
+          for (int pass = 0; pass < 2; ++pass)                       // black keys sit on top, so test them first
+          for (int pc = 0; pc < 12; ++pc)
+          if (isBlackKey (pc) == (pass == 0) && keyRect (pc).contains (pos))
+          { setChoice ("root", pc); return; }
+          for (int i = 0; i < 5; ++i) if (scalePill (i).contains (pos)) { setChoice ("scale", i); return; }
+          static const char* layerIds[6] = { "l_drums", "l_dhol", "l_bass", "l_sitar", "l_flute", "l_drone" };
+          for (int i = 0; i < 6; ++i) if (layerPill (i).contains (pos)) { toggleBool (layerIds[i]); return; }
+          }
+          void RagaForgeEditor::mouseDrag (const juce::MouseEvent& e)
+          {
+          if (draggingBpm)
+          setInt ("bpm", dragStartBpm - (e.y - dragStartY) / 3);
+          }
+          void RagaForgeEditor::mouseUp (const juce::MouseEvent&) { draggingBpm = false; }
+          void RagaForgeEditor::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w)
+          {
+          if (bpmRect.contains (e.position))
+          setInt ("bpm", getInt ("bpm") + (w.deltaY > 0 ? 1 : -1));
+          }
+          void RagaForgeEditor::timerCallback()
+          {
+          t += 1.0f / 30.0f;
+          stepPos = proc.stepPos.load();
+          bpmShown = proc.bpmShown.load();
+          playing = proc.isPlaying.load();
+          for (size_t i = 0; i < 6; ++i) layerLvl[i] = proc.layerLevel[i].load();
+          for (float& f : flash) f = std::max (0.0f, f - 0.1f);
+          const int idx = proc.scopeWrite.load();
+          for (int i = 0; i < 1024; ++i)
+          fftData[(size_t) i] = proc.scope[(size_t) ((idx - 1024 + i) & (RagaForgeProcessor::kScope - 1))].load (std::memory_order_relaxed) * hann[(size_t) i];
+          for (int i = 1024; i < 2048; ++i) fftData[(size_t) i] = 0.0f;
+          fft.performFrequencyOnlyForwardTransform (fftData.data());
+          for (int k = 0; k < 32; ++k)
+          {
+          const int lo = (int) std::round (std::pow (400.0, (double) k / 32.0));
+          const int hi = std::max (lo + 1, (int) std::round (std::pow (400.0, (double) (k + 1) / 32.0)));
+          float m = 0.0f;
+          for (int b = lo; b < hi && b < 512; ++b) m = std::max (m, fftData[(size_t) b]);
+          const float db = 20.0f * std::log10 (m / 40.0f + 1.0e-6f);
+          const float target = juce::jlimit (0.0f, 1.0f, (db + 60.0f) / 60.0f);
+          auto& v = bands[(size_t) k];
+          v += (target - v) * (target > v ? 0.6f : 0.12f);
+          peaks[(size_t) k] = std::max (v, peaks[(size_t) k] - 0.012f);
+          }
+          repaint();
+          }
+          void RagaForgeEditor::drawBackground (juce::Graphics& g, int w, int h) const
+          {
+          const float fw = (float) w, fh = (float) h;
+          g.setGradientFill (juce::ColourGradient (Col (0xff170c38), 0.0f, 0.0f, Col (0xff050114), 0.0f, fh, false));
+          g.fillAll();
+          g.setColour (gold.withAlpha (0.045f));                           // faint mandala line-art behind everything
+          for (float r = 60.0f; r < 520.0f; r += 36.0f)
+          g.drawEllipse (fw * 0.5f - r, 330.0f - r, r * 2.0f, r * 2.0f, 1.2f);
+          g.setColour (goldDim.withAlpha (0.9f));
+          g.drawRoundedRectangle (5.0f, 5.0f, fw - 10.0f, fh - 10.0f, 16.0f, 2.5f);
+          g.setColour (gold.withAlpha (0.25f));
+          g.drawRoundedRectangle (10.0f, 10.0f, fw - 20.0f, fh - 20.0f, 13.0f, 1.0f);
+          for (auto p : { juce::Point<float> (5.0f, 5.0f), { fw - 5.0f, 5.0f }, { 5.0f, fh - 5.0f }, { fw - 5.0f, fh - 5.0f } })
+          {
+          juce::Path d; d.addStar (p, 4, 3.0f, 11.0f, 0.0f);
+          g.setColour (gold); g.fillPath (d);
+          }
+          g.setFont (juce::Font (juce::FontOptions (36.0f, juce::Font::bold)));
+          g.setColour (Col (0xff5a3a0a));
+          g.drawText ("RAGA FORGE", 34, 10, 340, 40, juce::Justification::centredLeft);
+          g.setColour (gold);
+          g.drawText ("RAGA FORGE", 32, 8, 340, 40, juce::Justification::centredLeft);
+          g.setColour (Col (0xff0c0820));
+          g.fillRoundedRectangle (screenRect.expanded (7.0f), 18.0f);
+          g.setColour (Col (0xff463a82));
+          g.drawRoundedRectangle (screenRect.expanded (7.0f), 18.0f, 3.0f);
+          g.setGradientFill (juce::ColourGradient (Col (0xff06112b), 0.0f, screenRect.getY(), Col (0xff0b0422), 0.0f, screenRect.getBottom(), false));
+          g.fillRoundedRectangle (screenRect, 12.0f);
+          g.saveState();
+          juce::Path clip; clip.addRoundedRectangle (screenRect, 12.0f);
+          g.reduceClipRegion (clip);
+          g.setColour (cyan.withAlpha (0.05f));
+          for (float x = screenRect.getX(); x < screenRect.getRight(); x += 25.0f) g.drawVerticalLine ((int) x, screenRect.getY(), screenRect.getBottom());
+          for (float y = screenRect.getY(); y < screenRect.getBottom(); y += 25.0f) g.drawHorizontalLine ((int) y, screenRect.getX(), screenRect.getRight());
+          g.setColour (cyan.withAlpha (0.14f));
+          for (float r : { 118.0f, 92.0f, 60.0f })
+          g.drawEllipse (165.0f - r, 201.0f - r, r * 2.0f, r * 2.0f, 1.0f);
+          g.setColour (cyan.withAlpha (0.25f));
+          g.drawLine (318.0f, 252.0f, 722.0f, 252.0f, 1.0f);
+          g.restoreState();
+          g.setFont (mono (11.0f));
+          g.setColour (cyan.withAlpha (0.8f));
+          g.drawText ("KEY", 322, 74, 60, 14, juce::Justification::centredLeft);
+          g.drawText ("TEMPO", 322, 114, 80, 14, juce::Justification::centredLeft);
+          g.setColour (Col (0xff0c0820));
+          g.fillRoundedRectangle (30.0f, 554.0f, 700.0f, 78.0f, 14.0f);
+          g.setColour (Col (0xff463a82));
+          g.drawRoundedRectangle (30.0f, 554.0f, 700.0f, 78.0f, 14.0f, 2.0f);
+          static const char* names[3] = { "ENERGY", "REVERB", "VOLUME" };
+          g.setFont (mono (15.0f));
+          g.setColour (gold);
+          for (int i = 0; i < 3; ++i)
+          g.drawText (names[i], 50 + i * 240, 580, 80, 20, juce::Justification::centredLeft);
+          }
+          void RagaForgeEditor::drawMandala (juce::Graphics& g, float low, float mid, float high) const
+          {
+          const juce::Point<float> c (165.0f, 201.0f);
+          g.setGradientFill (juce::ColourGradient (violet.withAlpha (0.20f + 0.35f * low), c.x, c.y, violet.withAlpha (0.0f), c.x + 120.0f, c.y, true));
+          g.fillEllipse (c.x - 120.0f, c.y - 120.0f, 240.0f, 240.0f);
+          auto ring = [&] (int n, float r0, float len, float w, float rot, Col col)
+          {
+          for (int i = 0; i < n; ++i)
+          {
+          juce::Path p;
+          p.addEllipse (-w * 0.5f, -(r0 + len), w, len);
+          const auto tf = juce::AffineTransform::rotation (rot + (float) i * kTwoPi / (float) n).translated (c.x, c.y);
+          g.setColour (col.withAlpha (0.45f));
+          g.fillPath (p, tf);
+          g.setColour (col.brighter (0.3f).withAlpha (0.9f));
+          g.strokePath (p, juce::PathStrokeType (1.0f), tf);
+          }
+          };
+          ring (36, 48.0f, 12.0f + 36.0f * high, 7.0f,  t * 0.45f,          cyan);
+          ring (24, 30.0f, 22.0f + 50.0f * mid,  12.0f, -t * 0.30f + 0.13f, magenta);
+          ring (12, 24.0f, 30.0f + 62.0f * low,  22.0f, t * 0.20f,          gold);
+          const float level = (low + mid + high) / 3.0f;
+          const float cr = 14.0f + 10.0f * level;
+          g.setGradientFill (juce::ColourGradient (juce::Colours::white, c.x, c.y, gold, c.x + cr, c.y, true));
+          g.fillEllipse (c.x - cr, c.y - cr, cr * 2.0f, cr * 2.0f);
+          g.setColour (gold.brighter (0.4f));
+          g.drawEllipse (c.x - cr, c.y - cr, cr * 2.0f, cr * 2.0f, 1.5f);
+          }
+          void RagaForgeEditor::drawScreen (juce::Graphics& g) const
+          {
+          g.saveState();
+          juce::Path clip; clip.addRoundedRectangle (screenRect, 12.0f);
+          g.reduceClipRegion (clip);
+          float low = 0, mid = 0, high = 0;
+          for (int i = 0; i < 10; ++i) low += bands[(size_t) i];
+          for (int i = 10; i < 22; ++i) mid += bands[(size_t) i];
+          for (int i = 22; i < 32; ++i) high += bands[(size_t) i];
+          low = juce::jmin (1.0f, low / 10.0f * 1.4f);
+          mid = juce::jmin (1.0f, mid / 12.0f * 1.6f);
+          high = juce::jmin (1.0f, high / 10.0f * 2.0f);
+          drawMandala (g, low, mid, high);
+          const int root = getInt ("root"), scale = getInt ("scale");
+          g.setFont (mono (26.0f));
+          glowText (g, juce::String (RagaForgeProcessor::noteName (root)) + "  " + RagaForgeProcessor::scaleName (scale),
+          { 318, 86, 404, 30 }, gold, juce::Justification::centredLeft);
+          g.setFont (mono (52.0f));
+          glowText (g, juce::String ((int) std::round (bpmShown)), bpmRect.toNearestInt(), cyan, juce::Justification::centredLeft);
+          for (int i = 0; i < 2; ++i)
+          {
+          const auto r = i == 0 ? bpmUp : bpmDown;
+          juce::Path tri;
+          if (i == 0) tri.addTriangle (r.getCentreX(), r.getY() + 4.0f, r.getX() + 5.0f, r.getBottom() - 4.0f, r.getRight() - 5.0f, r.getBottom() - 4.0f);
+          else        tri.addTriangle (r.getCentreX(), r.getBottom() - 4.0f, r.getX() + 5.0f, r.getY() + 4.0f, r.getRight() - 5.0f, r.getY() + 4.0f);
+          g.setColour (cyan.withAlpha (0.35f)); g.fillRoundedRectangle (r, 5.0f);
+          g.setColour (cyan); g.fillPath (tri);
+          }
+          const bool sync = getBool ("sync");
+          g.setFont (mono (13.0f));
+          g.setColour (playing ? Col (0xff5dff9a) : Col (0xff8a7fc0));
+          g.drawText (playing ? "PLAYING" : (sync ? "WAITING FOR HOST" : "STOPPED"), 566, 136, 160, 18, juce::Justification::centredLeft);
+          g.setColour (sync ? cyan : Col (0xff6a60a0));
+          g.drawText (sync ? "TEMPO: HOST" : "TEMPO: MANUAL", 566, 158, 160, 18, juce::Justification::centredLeft);
+          const int bar = ((int) stepPos / 16) % 4, step = (int) stepPos % 16;
+          for (int i = 0; i < 16; ++i)
+          {
+          const juce::Rectangle<float> r (318.0f + (float) i * 25.0f, 200.0f, 19.0f, 11.0f);
+          const bool lit = playing && i == step;
+          g.setColour (lit ? magenta : ((i % 4) == 0 ? Col (0xff3a2f6a) : Col (0xff251c4a)));
+          g.fillRoundedRectangle (r, 3.0f);
+          if (lit)
+          {
+          g.setColour (magenta.withAlpha (0.35f));
+          g.fillRoundedRectangle (r.expanded (4.0f), 6.0f);
+          }
+          }
+          g.setFont (mono (11.0f));
+          for (int i = 0; i < 4; ++i)
+          {
+          const juce::Rectangle<float> r (318.0f + (float) i * 50.0f, 220.0f, 44.0f, 20.0f);
+          const bool lit = playing && i == bar;
+          g.setColour (lit ? gold : Col (0xff251c4a));
+          g.fillRoundedRectangle (r, 5.0f);
+          g.setColour (lit ? Col (0xff1a0f3a) : Col (0xff8a7fc0));
+          g.drawText ("BAR " + juce::String (i + 1), r.toNearestInt(), juce::Justification::centred);
+          }
+          for (int k = 0; k < 32; ++k)
+          {
+          const float x = 320.0f + (float) k * 12.5f;
+          const float h = 2.0f + bands[(size_t) k] * 66.0f;
+          const Col c = cyan.interpolatedWith (magenta, (float) k / 31.0f);
+          g.setColour (c.withAlpha (0.22f));
+          g.fillRoundedRectangle (x - 1.5f, 330.0f - h - 2.0f, 12.0f, h + 4.0f, 3.0f);
+          g.setColour (c);
+          g.fillRoundedRectangle (x, 330.0f - h, 9.0f, h, 2.0f);
+          g.setColour (juce::Colours::white.withAlpha (0.9f));
+          g.fillRect (x, 330.0f - 2.0f - peaks[(size_t) k] * 66.0f, 9.0f, 2.0f);
+          }
+          if (overlay.isValid())
+          g.drawImageAt (overlay, (int) screenRect.getX(), (int) screenRect.getY());
+          g.restoreState();
+          }
+          void RagaForgeEditor::drawKeys (juce::Graphics& g) const
+          {
+          const int root = getInt ("root"), scale = getInt ("scale");
+          const int* sc = raga::scaleIntervals (scale);
+          bool inScale[12] = {};
+          for (int i = 0; i < 7; ++i) inScale[(root + sc[i]) % 12] = true;
+          const float bassLvl = juce::jmin (1.0f, layerLvl[2] * 3.0f + layerLvl[0] * 1.5f);
+          const float pulse = 0.5f + 0.5f * std::sin (t * 6.0f);
+          for (int pass = 0; pass < 2; ++pass)
+          for (int pc = 0; pc < 12; ++pc)
+          {
+          if (isBlackKey (pc) != (pass == 1)) continue;
+          const bool black = isBlackKey (pc);
+          const bool isRoot = pc == root;
+          auto r = keyRect (pc);
+          if (isRoot) r = r.translated (0.0f, 3.0f);
+          const float cx = r.getCentreX();
+          const Col gem = Col::fromHSV ((float) pc / 12.0f, 0.55f, 1.0f, 1.0f);
+          if (isRoot)                                                   // glow from the chosen key
+          {
+          const float a = 0.35f + 0.25f * pulse + 0.3f * bassLvl;
+          g.setGradientFill (juce::ColourGradient (magenta.withAlpha (a), cx, r.getY() + 30.0f, magenta.withAlpha (0.0f), cx + 95.0f, r.getY() + 30.0f, true));
+          g.fillEllipse (cx - 95.0f, r.getY() - 65.0f, 190.0f, 190.0f);
+          }
+          juce::Path body;
+          body.addRoundedRectangle (r.getX(), r.getY(), r.getWidth(), r.getHeight(), black ? 8.0f : 12.0f, black ? 8.0f : 12.0f, false, false, true, true);
+          g.setColour (Col (0x66000000));
+          g.fillPath (body, juce::AffineTransform::translation (0.0f, 4.0f));
+          if (black)
+          {
+          g.setGradientFill (juce::ColourGradient (isRoot ? Col (0xff7a1d6a) : Col (0xff2e1a58), r.getX(), r.getY(),
+          isRoot ? Col (0xff2a0626) : Col (0xff06020f), r.getX(), r.getBottom(), false));
+          g.fillPath (body);
+          g.setColour (isRoot ? magenta : (inScale[pc] ? cyan.withAlpha (0.9f) : Col (0xff4a3d8a).withAlpha (0.5f)));
+          g.strokePath (body, juce::PathStrokeType (2.0f));
+          g.setColour (juce::Colours::white.withAlpha (0.10f));
+          g.fillRoundedRectangle (r.getX() + 5.0f, r.getY() + 4.0f, 6.0f, r.getHeight() - 20.0f, 3.0f);
+          g.setFont (mono (12.0f));
+          g.setColour (isRoot ? juce::Colours::white : (inScale[pc] ? gold : goldDim.withAlpha (0.6f)));
+          g.drawText (RagaForgeProcessor::noteName (pc), r.toNearestInt().withTrimmedTop ((int) r.getHeight() - 24), juce::Justification::centred);
+          }
+          else
+          {
+          const Col top = isRoot ? Col (0xffffa63c) : (inScale[pc] ? Col (0xfff4fdff) : Col (0xffefe6d4));
+          const Col bot = isRoot ? Col (0xffff3fa8) : (inScale[pc] ? Col (0xffb4e6f0) : Col (0xffd2c4a8));
+          g.setGradientFill (juce::ColourGradient (top, r.getX(), r.getY(), bot, r.getX(), r.getBottom(), false));
+          g.fillPath (body);
+          if (! inScale[pc])
+          {
+          g.setColour (Col (0xff1a0f3a).withAlpha (0.50f));
+          g.fillPath (body);
+          }
+          g.setColour (goldDim);
+          g.strokePath (body, juce::PathStrokeType (2.5f));
+          g.setColour (juce::Colours::white.withAlpha (0.45f));
+          g.fillRoundedRectangle (r.getX() + 6.0f, r.getY() + 4.0f, 5.0f, r.getHeight() - 24.0f, 2.5f);
+          juce::Path diamond;                                       // little jewel on every key
+          diamond.addQuadrilateral (cx, r.getBottom() - 46.0f, cx + 9.0f, r.getBottom() - 36.0f, cx, r.getBottom() - 26.0f, cx - 9.0f, r.getBottom() - 36.0f);
+          g.setColour (gem.withAlpha (inScale[pc] ? 1.0f : 0.5f));
+          g.fillPath (diamond);
+          g.setColour (juce::Colours::white.withAlpha (0.8f));
+          g.strokePath (diamond, juce::PathStrokeType (1.0f));
+          g.setFont (mono (17.0f));
+          g.setColour (isRoot ? juce::Colours::white : Col (0xff2a1a58));
+          g.drawText (RagaForgeProcessor::noteName (pc), r.toNearestInt().withTrimmedTop ((int) r.getHeight() - 24), juce::Justification::centred);
+          }
+          if (inScale[pc] && ! isRoot)                                  // glowing dot marks the notes of the scale
+          {
+          const float dy = r.getY() + (black ? 12.0f : 14.0f);
+          g.setGradientFill (juce::ColourGradient (cyan.withAlpha (0.7f), cx, dy, cyan.withAlpha (0.0f), cx + 9.0f, dy, true));
+          g.fillEllipse (cx - 9.0f, dy - 9.0f, 18.0f, 18.0f);
+          g.setColour (cyan);
+          g.fillEllipse (cx - 3.5f, dy - 3.5f, 7.0f, 7.0f);
+          }
+          if (isRoot)
+          {
+          juce::Path star; star.addStar ({ cx, r.getY() + 13.0f }, 5, 3.5f, 8.0f, 0.0f);
+          g.setColour (juce::Colours::white); g.fillPath (star);
+          }
+          }
+          }
+          void RagaForgeEditor::drawPills (juce::Graphics& g) const
+          {
+          auto pill = [&] (juce::Rectangle<float> r, const juce::String& text, bool on, Col glow, float lvl)
+          {
+          if (on && lvl > 0.02f)
+          {
+          g.setColour (glow.withAlpha (juce::jmin (0.5f, lvl * 1.2f)));
+          g.fillRoundedRectangle (r.expanded (3.0f + lvl * 4.0f), 12.0f);
+          }
+          if (on) g.setGradientFill (juce::ColourGradient (glow.withAlpha (0.95f), r.getX(), r.getY(), glow.darker (0.5f), r.getX(), r.getBottom(), false));
+          else    g.setColour (Col (0xff1a1240));
+          g.fillRoundedRectangle (r, r.getHeight() * 0.5f);
+          g.setColour (on ? glow.brighter (0.4f) : Col (0xff463a82));
+          g.drawRoundedRectangle (r, r.getHeight() * 0.5f, 2.0f);
+          g.setFont (mono (12.0f));
+          g.setColour (on ? Col (0xff160a30) : Col (0xff8a7fc0));
+          g.drawText (text, r.toNearestInt(), juce::Justification::centred);
+          };
+          const int scale = getInt ("scale");
+          for (int i = 0; i < 5; ++i)
+          pill (scalePill (i), RagaForgeProcessor::scaleName (i), i == scale, gold, 0.0f);
+          static const char* layerNames[6] = { "DRUMS", "DHOL", "BASS", "SITAR", "FLUTE", "DRONE" };
+          static const char* layerIds[6]   = { "l_drums", "l_dhol", "l_bass", "l_sitar", "l_flute", "l_drone" };
+          static const Col layerCols[6]    = { Col (0xffff5f7a), Col (0xffffa63c), Col (0xffb46bff), Col (0xff46f0ff), Col (0xff5dff9a), Col (0xffff4fd8) };
+          for (int i = 0; i < 6; ++i)
+          pill (layerPill (i), layerNames[i], getBool (layerIds[i]), layerCols[i], playing ? juce::jmin (1.0f, layerLvl[(size_t) i] * 3.0f) : 0.0f);
+          }
+          void RagaForgeEditor::drawButtons (juce::Graphics& g) const
+          {
+          static const char* names[4] = { "PLAY", "NEW", "EXPORT", "SYNC" };
+          const bool on[4] = { getBool ("play"), false, false, getBool ("sync") };
+          static const Col cols[4] = { Col (0xff5dff9a), magenta, gold, cyan };
+          for (int i = 0; i < 4; ++i)
+          {
+          const auto r = btnRect (i);
+          const Col c = cols[i];
+          const float f = flash[i];
+          if (on[i] || f > 0.0f)
+          {
+          g.setColour (c.withAlpha (on[i] ? 0.35f : 0.5f * f));
+          g.fillRoundedRectangle (r.expanded (4.0f), 12.0f);
+          }
+          g.setGradientFill (juce::ColourGradient (on[i] ? c : Col (0xff2a1f58), r.getX(), r.getY(), on[i] ? c.darker (0.5f) : Col (0xff140c32), r.getX(), r.getBottom(), false));
+          g.fillRoundedRectangle (r, 10.0f);
+          g.setColour (on[i] ? c.brighter (0.4f) : c.withAlpha (0.7f));
+          g.drawRoundedRectangle (r, 10.0f, 2.0f);
+          g.setFont (mono (13.0f));
+          g.setColour (on[i] ? Col (0xff160a30) : c);
+          juce::String label = names[i];
+          if (i == 0 && on[0]) label = "STOP";
+          g.drawText (label, r.toNearestInt().withTrimmedLeft (i == 0 ? 14 : 0), juce::Justification::centred);
+          if (i == 0)                                                     // play / stop icon
+          {
+          juce::Path icon;
+          if (on[0]) icon.addRectangle (r.getX() + 10.0f, r.getCentreY() - 5.0f, 9.0f, 10.0f);
+          else       icon.addTriangle (r.getX() + 10.0f, r.getCentreY() - 6.0f, r.getX() + 10.0f, r.getCentreY() + 6.0f, r.getX() + 20.0f, r.getCentreY());
+          g.setColour (on[0] ? Col (0xff160a30) : c);
+          g.fillPath (icon);
+          }
+          }
+          if (t - toastTime < 9.0f && toast.isNotEmpty())
+          {
+          g.setFont (mono (11.0f));
+          g.setColour (cyan);
+          g.drawText (toast, 34, 46, 700, 14, juce::Justification::centredLeft);
+          }
+          else
+          {
+          g.setFont (mono (11.0f));
+          g.setColour (Col (0xff8a7fc0));
+          g.drawText ("pick a key + tempo, press PLAY, then EXPORT to save the loop as a WAV", 34, 46, 700, 14, juce::Justification::centredLeft);
+          }
+          }
+          void RagaForgeEditor::paint (juce::Graphics& g)
+          {
+          if (background.isValid()) g.drawImageAt (background, 0, 0);
+          else                      drawBackground (g, getWidth(), getHeight());
+          drawScreen (g);
+          drawKeys (g);
+          drawPills (g);
+          drawButtons (g);
+          }
+          void RagaForgeEditor::resized()
+          {
+          for (size_t i = 0; i < knobs.size(); ++i)
+          knobs[i].slider.setBounds (50 + (int) i * 240 + 78, 554, 120, 74);
+          if (getWidth() > 0 && getHeight() > 0)
+          {
+          background = juce::Image (juce::Image::ARGB, getWidth(), getHeight(), true);
+          { juce::Graphics bg (background); drawBackground (bg, getWidth(), getHeight()); }
+          const int ow = (int) screenRect.getWidth(), oh = (int) screenRect.getHeight();
+          overlay = juce::Image (juce::Image::ARGB, ow, oh, true);
+          juce::Graphics og (overlay);
+          og.setColour (juce::Colours::black.withAlpha (0.16f));
+          for (int y = 0; y < oh; y += 3) og.fillRect (0, y, ow, 1);
+          og.setGradientFill (juce::ColourGradient (juce::Colours::white.withAlpha (0.10f), 0.0f, 0.0f, juce::Colours::white.withAlpha (0.0f), 0.0f, 110.0f, false));
+          og.fillRect (0, 0, ow, 110);
+          og.setGradientFill (juce::ColourGradient (Col (0x00000000), (float) ow * 0.5f, (float) oh * 0.5f, Col (0x70000000), 0.0f, 0.0f, true));
+          og.fillRect (0, 0, ow, oh);
+          }
+          }
+          RF_EOF
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --config Release
+      - name: Upload plugin
+        uses: actions/upload-artifact@v4
+        with:
+          name: RagaForge-VST3-Windows
+          path: build/RagaForge_artefacts/Release/VST3/
